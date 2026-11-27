@@ -16,7 +16,7 @@ Task 1.1 runs first: if it fails, the change returns to planning.
 ## 3. NIF
 
 - [x] 3.1 Configuration handle with certificate, key, the four client verification modes and ALPN; `:request` checks proof of possession against the SubjectPublicKeyInfo only; unsupported keys fail with an error naming them
-- [ ] 3.2 `feed`, `encrypt`, `close_write`, peer certificate and negotiated protocol, without unsafe code
+- [x] 3.2 `feed`, `encrypt`, `close_write`, peer certificate and negotiated protocol, without unsafe code (handshake input on a dirty scheduler, `feed` refused until the handshake ends, 64 KiB per call; Rust tests against a rustls client and Elixir tests against an OTP `:ssl` client, whose `shutdown(:write)` sent a TCP FIN without `close_notify`)
 - [ ] 3.3 Regression tests: input after `close_notify` does not spin, no write after our `close_notify`, buffers drained
 - [ ] 3.4 `panic = "unwind"` in every profile, checked by the canonical check; a test-only forced panic surfaces as an exception while another connection keeps working
 - [ ] 3.5 `cargo-fuzz` targets for handshake and record input, including after `close_notify`, and for the public-key reader: bounded run in CI, longer run before release

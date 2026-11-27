@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod connection;
 mod der;
 
 rustler::init!("Elixir.Teals.Native");

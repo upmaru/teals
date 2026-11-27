@@ -18,5 +18,24 @@ defmodule Teals.Native do
   # Runs on a dirty CPU scheduler.
   def config_new(_cert_pem, _key_pem, _verify, _cacerts_pem, _alpn), do: err()
 
+  # One connection. Only its connection process calls these, which fixes the
+  # order of the ciphertext. Inputs over 64 KiB raise `badarg`.
+  #
+  # feed/2 and feed_handshake/2 return {:ok, plaintext, ciphertext, state} or
+  # {:error, reason, ciphertext}, with state :handshaking, :open or
+  # :read_closed. feed_handshake/2 runs on a dirty CPU scheduler; feed/2
+  # raises `badarg` while the handshake is in progress.
+  def connection_new(_config), do: err()
+  def feed_handshake(_conn, _ciphertext), do: err()
+  def feed(_conn, _ciphertext), do: err()
+  # {:ok, ciphertext} | {:error, :handshaking | :write_closed | :closed}
+  def encrypt(_conn, _plaintext), do: err()
+  # The ciphertext carrying close_notify; empty after the first call.
+  def close_write(_conn), do: err()
+  # DER binary or nil.
+  def peer_certificate(_conn), do: err()
+  # Binary or nil.
+  def alpn_protocol(_conn), do: err()
+
   defp err, do: :erlang.nif_error(:nif_not_loaded)
 end

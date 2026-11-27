@@ -26,7 +26,6 @@ mod atoms {
 }
 
 pub struct Config {
-    #[allow(dead_code)] // read by the connection NIFs of later tasks
     pub(crate) inner: Arc<ServerConfig>,
 }
 
@@ -34,7 +33,7 @@ pub struct Config {
 impl Resource for Config {}
 
 #[derive(Debug, PartialEq)]
-enum ConfigError {
+pub(crate) enum ConfigError {
     NoCertificate,
     InvalidCertificate,
     InvalidKey,
@@ -65,7 +64,7 @@ impl Encoder for ConfigError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Verify {
+pub(crate) enum Verify {
     None,
     Request,
     Optional,
@@ -108,7 +107,7 @@ fn config_new<'a>(
     }
 }
 
-fn build(
+pub(crate) fn build(
     cert_pem: &[u8],
     key_pem: &[u8],
     verify: Verify,
