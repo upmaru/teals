@@ -25,8 +25,11 @@ with warnings as errors, Credo, `cargo fmt` and `clippy`, tests, OpenSpec).
 Do not commit ignored `_build`, `deps`, `native/teals_nif/target` or
 `priv/native` outputs.
 
-Do not push, tag, create releases or publish packages without the
-maintainer's authorization. Every pull request opened by a bot or automated
+Use Git Flow: `main` is released history, `develop` is integration,
+`feature/*` starts from `develop`, `release/*` starts from `develop` and
+finishes into both, and `hotfix/*` starts from `main` and finishes into both.
+Do not push, finish or merge branches, tag, create releases or publish
+packages without the maintainer's authorization. Every pull request opened by a bot or automated
 agent must be created as a draft (for example, `gh pr create --draft`) and
 remain a draft until a human marks it ready for review. Bots and agents must
 never mark any pull request ready for review.
