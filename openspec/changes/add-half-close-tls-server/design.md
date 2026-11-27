@@ -200,9 +200,12 @@ listener setting, because one listener carries both kinds of traffic.
   last response bytes or Close frame are still queued; they are sent within
   `close_timeout`.
 - Nothing new is accepted after the owner exits. A host that kills a stream's
-  owner on revocation stops the stream at once; only bytes already accepted are
-  flushed, as kernel buffers drain after an `:ssl` socket closes today. A host
-  with a revocation deadline sets `close_timeout` inside it.
+  owner on revocation stops the stream at once; only bytes already accepted
+  (at most the writer's 512 KiB) are flushed, within `close_timeout`, as kernel
+  buffers drain after an `:ssl` socket closes today. A host's revocation bound
+  therefore counts from the owner's exit, as it does on `:ssl`. A host that
+  wants the TCP close itself inside its bound must leave `close_timeout` of
+  room before the bound ends.
 - If the connection process fails in a way it can catch, it reports
   `{:teals_error, socket, reason}` before exiting.
 
@@ -211,8 +214,9 @@ listener setting, because one listener carries both kinds of traffic.
 `Teals.config/1` builds a rustls `ServerConfig` once and returns an opaque
 handle shared by all connections. Key material stays inside the handle, so it
 does not appear in Ranch's options or logs. It also holds `close_timeout`
-(default 2,000 ms). Handshake input runs on dirty CPU schedulers; later calls
-run on normal schedulers with 64 KiB caps.
+(default 1,000 ms, the same as Cowboy's default `linger_timeout`). Handshake
+input runs on dirty CPU schedulers; later calls run on normal schedulers with
+64 KiB caps.
 
 Only TLS 1.3 is offered. TLS 1.2 treats `close_notify` as closing both
 directions. The crypto provider is `ring`, the one that was tested.
@@ -372,9 +376,27 @@ released before the host switches.
 - Grant Docker access by an enrolled client certificate with the `docker`
   scope, and close a revoked certificate's Docker streams within the same
   interval as its Incus streams.
-- Set `close_timeout` within its revocation deadline.
+- Count its revocation bound from the stream owner's exit, as on `:ssl`, and
+  document that the TCP close follows within `close_timeout` (decision 6).
 - Give Docker clients the gateway's certificate as their CA, with names that
   match the address they dial (decision 7).
+
+### 12. License and release targets
+
+The license is Apache-2.0, like the gateway libraries this serves. Every
+locked crate is compatible: rustls (Apache-2.0, ISC or MIT), `ring`
+(Apache-2.0 and ISC), Rustler (Apache-2.0 or MIT), and the small
+dependencies under MIT, Apache-2.0, ISC, BSD-3-Clause or Unicode-3.0.
+`cargo deny` keeps it that way (task 8.2).
+
+The first release ships precompiled NIFs for:
+
+- `aarch64-apple-darwin`, where the first gateway host runs;
+- `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, which CI tests
+  anyway.
+
+Intel macOS and musl Linux are left out until a host needs them; there,
+`:teals` builds from source with Rust.
 
 ## Migration / Rollback
 
@@ -441,8 +463,10 @@ one gateway.
 - **rustls memory is invisible to BEAM accounting** → measure per connection;
   document Ranch `max_connections` as the limit.
 - **Flushing on owner exit** delays the TCP close by up to `close_timeout`
-  after a revocation kill → no new data is accepted after the kill; hosts set
-  `close_timeout` inside their deadline.
+  after a revocation kill → no new data is accepted after the kill, and the
+  bound counts from the kill (decision 6). A host whose check and kill already
+  fill its bound, such as a 4.5 s check plus a 0.5 s grace against 5 s, closes
+  TCP up to `close_timeout` after the bound.
 - **A peer that vanishes after `close_notify`** is noticed only when a write
   fails → owners need their own idle timeout.
 - **A half-closed connection that Cowboy still owns** stays until Cowboy's
@@ -451,7 +475,5 @@ one gateway.
 
 ## Open Questions
 
-1. License: Apache-2.0, like the sibling libraries?
-2. Is `x86_64-apple-darwin` or musl Linux needed in the first release?
-3. Default `close_timeout`: 2,000 ms fits a host that rechecks revocation about
-   every 3 s against a 5 s deadline. Is a shorter or longer default better?
+None. Task 1.2 answered them: license and targets in decision 12, default
+`close_timeout` in decisions 6 and 7.

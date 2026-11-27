@@ -2,13 +2,21 @@
 
 ### Requirement: Users do not need a Rust toolchain
 
-Releases SHALL provide precompiled NIFs for the supported targets, verified by
-checksum before loading, and SHALL still allow a build from source.
+Releases SHALL provide precompiled NIFs for the supported targets
+`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and
+`aarch64-unknown-linux-gnu`, verified by checksum before loading, and SHALL
+still allow a build from source.
 
 #### Scenario: Supported target
 
 - **WHEN** a project on a supported target without Rust adds `:teals`
 - **THEN** it compiles and completes a handshake
+
+#### Scenario: Other target
+
+- **WHEN** a project on another target with Rust installed adds `:teals` and
+  forces a source build
+- **THEN** it compiles from source and completes a handshake
 
 #### Scenario: Altered artifact
 

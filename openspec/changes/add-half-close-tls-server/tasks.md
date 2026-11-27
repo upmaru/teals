@@ -3,7 +3,7 @@
 Task 1.1 runs first: if it fails, the change returns to planning.
 
 - [x] 1.1 Docker CLI hijack over rustls, end to end (passed 8/8 in 3 runs against a scripted engine; the CLI accepted the server's own certificate as CA for 127.0.0.1 and offered no ALPN): with the existing NIF prototype and a minimal Ranch transport under `:cowboy_clear`, take over a Docker raw upgrade and relay it to a scripted or disposable engine. The pinned Docker CLI must receive all output written after its stdin EOF for `exec -i` with redirected stdin, `exec` and `run` without stdin, and attach. Also check that the CLI accepts the server's own certificate as its CA for the address it dials, and record its ALPN offer.
-- [ ] 1.2 Answer the open questions in design.md (license, targets, default `close_timeout`)
+- [x] 1.2 Answer the open questions in design.md (license, targets, default `close_timeout`): Apache-2.0; precompiled for `aarch64-apple-darwin` and x86_64/aarch64 Linux gnu; `close_timeout` 1,000 ms, with revocation bounds counted from the owner's exit
 - [ ] 1.3 Verify the gateway's real server identities (default and operator) and enrolled client certificates with rustls/webpki in `:request` mode
 - [ ] 1.4 Pin a current Rust toolchain and Rustler; check whether `strip` still breaks loading on macOS
 - [ ] 1.5 Check ALPN `http/1.1` against the `incus` CLI with the any-certificate verifier
@@ -53,7 +53,7 @@ Task 1.1 runs first: if it fails, the change returns to planning.
 
 ## 8. Packaging
 
-- [ ] 8.1 `rustler_precompiled` build matrix and checksums
+- [ ] 8.1 `rustler_precompiled` build matrix for the three targets in design decision 12, and checksums
 - [ ] 8.2 `cargo deny` and dependency updates in CI
 - [ ] 8.3 Test on Linux and each published target
 - [ ] 8.4 Publish only with the maintainer's authorization

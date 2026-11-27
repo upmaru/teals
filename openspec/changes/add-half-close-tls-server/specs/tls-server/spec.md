@@ -14,7 +14,7 @@ connection processes.
 
 `Teals.config/1` SHALL validate the certificate chain, private key, client
 verification mode, ALPN protocols and `close_timeout`, and return an opaque
-handle or an error. `close_timeout` SHALL default to 2,000 ms. Key material
+handle or an error. `close_timeout` SHALL default to 1,000 ms. Key material
 MUST NOT appear when the handle is inspected or logged.
 
 #### Scenario: Mismatched key
