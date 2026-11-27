@@ -1,8 +1,10 @@
 [package]
 name = "teals_nif"
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.86"
+edition = "2024"
+# The oldest Rust for a source build: Rustler 0.39 needs 1.91. Development and
+# releases use the toolchain in rust-toolchain.toml.
+rust-version = "1.91"
 license = "Apache-2.0"
 publish = false
 
@@ -10,8 +12,8 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-rustler = "0.37"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustler = "0.39"
+# rustls (with ring) arrives with the NIF code in task 3.1.
 
 # A Rust panic must surface as an Erlang exception, never abort the VM.
 [profile.dev]
@@ -19,5 +21,6 @@ panic = "unwind"
 
 [profile.release]
 panic = "unwind"
-# macOS 27 dyld rejected a stripped cdylib from Rust 1.86 (task 1.4 rechecks).
-strip = false
+# Rust 1.86 stripped cdylibs that macOS 27 dyld refused ("mis-aligned LINKEDIT
+# string pool"); built with the pinned toolchain they load (task 1.4).
+strip = true

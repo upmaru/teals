@@ -5,7 +5,7 @@ Task 1.1 runs first: if it fails, the change returns to planning.
 - [x] 1.1 Docker CLI hijack over rustls, end to end (passed 8/8 in 3 runs against a scripted engine; the CLI accepted the server's own certificate as CA for 127.0.0.1 and offered no ALPN): with the existing NIF prototype and a minimal Ranch transport under `:cowboy_clear`, take over a Docker raw upgrade and relay it to a scripted or disposable engine. The pinned Docker CLI must receive all output written after its stdin EOF for `exec -i` with redirected stdin, `exec` and `run` without stdin, and attach. Also check that the CLI accepts the server's own certificate as its CA for the address it dials, and record its ALPN offer.
 - [x] 1.2 Answer the open questions in design.md (license, targets, default `close_timeout`): Apache-2.0; precompiled for `aarch64-apple-darwin` and x86_64/aarch64 Linux gnu; `close_timeout` 1,000 ms, with revocation bounds counted from the owner's exit
 - [x] 1.3 Verify the gateway's real server identities (default and operator) and enrolled client certificates with rustls/webpki in `:request` mode (generated identities and client certificates of every kind, beside an OTP control: the default and common operator identities work; P-521 and RSA-1024 identities fail; webpki's full parse refused X.509 v1 and unknown critical extensions, so `:request` now checks the public key only; see decision 7)
-- [ ] 1.4 Pin a current Rust toolchain and Rustler; check whether `strip` still breaks loading on macOS
+- [x] 1.4 Pin a current Rust toolchain and Rustler; check whether `strip` still breaks loading on macOS (Rust 1.100.0, Rustler crate 0.39 with Elixir `rustler` 0.38 and `rustler_precompiled` 0.10; stripped NIFs from 1.86 fail on macOS 27 dyld, from 1.100 they load, so release builds are stripped)
 - [ ] 1.5 Check ALPN `http/1.1` against the `incus` CLI with the any-certificate verifier
 
 ## 2. Project
@@ -55,5 +55,5 @@ Task 1.1 runs first: if it fails, the change returns to planning.
 
 - [ ] 8.1 `rustler_precompiled` build matrix for the three targets in design decision 12, and checksums
 - [ ] 8.2 `cargo deny` and dependency updates in CI
-- [ ] 8.3 Test on Linux and each published target
+- [ ] 8.3 Test on Linux and each published target, loading the stripped release artifact itself (the empty skeleton NIF loaded even when 1.86's strip broke real ones)
 - [ ] 8.4 Publish only with the maintainer's authorization

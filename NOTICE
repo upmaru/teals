@@ -3,6 +3,5 @@ Copyright 2026 teals contributors
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
-The NIF links rustls (Apache-2.0, ISC or MIT) and ring (Apache-2.0 and ISC)
-and other Rust crates under their own licenses, listed in
+The NIF links Rust crates under their own licenses, listed in
 native/teals_nif/Cargo.lock.

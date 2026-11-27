@@ -426,6 +426,16 @@ The first release ships precompiled NIFs for:
 Intel macOS and musl Linux are left out until a host needs them; there,
 `:teals` builds from source with Rust.
 
+The NIF is developed, tested and released with Rust 1.100.0, pinned in
+`rust-toolchain.toml`, with the Rustler 0.39 crate, Elixir `rustler` 0.38 and
+`rustler_precompiled` 0.10 (task 1.4). A source build needs Rust 1.91 or later
+(Rustler 0.39's minimum), declared as the crate's `rust-version`. Release
+builds are stripped. Rust 1.86 produced stripped libraries that macOS 27's
+dyld refused ("mis-aligned LINKEDIT string pool"), while unstripped ones
+loaded. With Rust 1.100 the stripped prototype NIF loads and builds a TLS
+configuration. The prototype gates ran on 1.86; the NIF tests in section 3
+rerun their cases on the pinned toolchain.
+
 ## Migration / Rollback
 
 For an existing OTP `:ssl` gateway, ending with Docker on that gateway:

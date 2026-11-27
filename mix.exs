@@ -47,9 +47,9 @@ defmodule Teals.MixProject do
   # lockfiles.
   defp deps do
     [
-      {:rustler_precompiled, "~> 0.9"},
+      {:rustler_precompiled, "~> 0.10"},
       # Only for building the NIF from source; precompiled users do not need it.
-      {:rustler, "~> 0.37", optional: true},
+      {:rustler, "~> 0.38", optional: true},
       # The Ranch transport and Cowboy stream handler are optional.
       {:ranch, "~> 2.2", optional: true},
       {:cowboy, "~> 2.12", optional: true},
