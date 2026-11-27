@@ -58,6 +58,14 @@ key they prove, and clients with none.
 
 #### Scenario: Server identity types
 
-- **WHEN** the listener is configured with an ECDSA P-384 certificate, or with
-  an operator certificate of another supported key type
+- **WHEN** the listener is configured with the gateway's default ECDSA P-384
+  identity, or an operator identity with an ECDSA P-256 or P-384 or an RSA key
+  of at least 2048 bits, in SEC1, PKCS#1 or PKCS#8 form, with or without an
+  issuing chain
 - **THEN** `Teals.config/1` accepts it and clients complete a handshake
+
+#### Scenario: Unsupported server key
+
+- **WHEN** the configured identity has an ECDSA P-521 key or an RSA key under
+  2048 bits
+- **THEN** `Teals.config/1` returns an error that names the unsupported key

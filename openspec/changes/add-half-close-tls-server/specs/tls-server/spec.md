@@ -60,6 +60,25 @@ certificate SHALL be available as DER.
 - **WHEN** an `incus` or Docker client presents a self-signed certificate
 - **THEN** the handshake succeeds and `peercert/1` returns it
 
+#### Scenario: Certificate shapes OTP accepts in request mode
+
+- **WHEN** a client presents an X.509 version 1 certificate, one with an
+  unknown critical extension, an expired one or one not yet valid, and proves
+  its key
+- **THEN** the handshake succeeds and `peercert/1` returns it
+
+#### Scenario: Supported client keys in request mode
+
+- **WHEN** a client's certificate has an ECDSA P-256 or P-384, Ed25519, or RSA
+  key of at least 2048 bits
+- **THEN** the handshake succeeds and `peercert/1` returns it
+
+#### Scenario: Client key the provider cannot verify
+
+- **WHEN** a client's only certificate has a P-521, Ed448 or RSA-PSS key
+- **THEN** the server's certificate request does not offer a scheme for it, and
+  a client that sends no certificate is accepted as having none
+
 #### Scenario: Certificate without its key
 
 - **WHEN** a client presents a certificate and signs with a different key

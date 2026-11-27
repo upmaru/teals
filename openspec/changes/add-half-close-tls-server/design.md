@@ -102,8 +102,10 @@ lost all such output in an earlier test with a real engine.
 | All data before `close_notify` delivered before EOF (5 B, 8 MiB) | The full Ranch transport (the gate used a minimal prototype) |
 | 32 MiB and two-way transfers with separate owner and writer processes | Several waiting senders, `send_timeout` |
 | Truncation (FIN without `close_notify`) reported as an error | KeyUpdate; corrupted or forged records |
-| Client certificate required, missing, and from the wrong CA | CA mode with optional certificates; expired or X.509 v1 certificates |
-| Any certificate requested and accepted: `incus` 7.5.1 and Docker 29.8.2 CLIs, no certificate, and one without its key refused | Key types other than ECDSA P-384; operator certificates |
+| Client certificate required, missing, and from the wrong CA | CA mode with optional certificates |
+| Any certificate requested and accepted: `incus` 7.5.1 and Docker 29.8.2 CLIs, no certificate, and one without its key refused | |
+| `:request` with every client certificate kind beside OTP (task 1.3): the `incus` CLI's own, Docker's documented RSA-4096, ECDSA P-256 and P-384, Ed25519, RSA-2048, expired, not yet valid, X.509 v1 and an unknown critical extension; P-521, Ed448, RSA-PSS and RSA-1024 differ (decision 7) | Certificates enrolled on a live gateway (generated ones of the same kinds were used) |
+| Server identities beside OTP (task 1.3): the gateway's own generator's default, ECDSA P-256 (SEC1) and P-384 (PKCS#8), RSA-2048 (PKCS#1) and RSA-4096 (PKCS#8), EC and RSA chains; P-521 and RSA-1024 refused by rustls | A live host's own files |
 | `:request` verifier inside the NIF, certificate read through `:cowboy_req.cert/1` over TLS (gate 1.1) | Plug's `get_peer_data/1` over TLS |
 | Docker CLI hijacks over rustls with a Cowboy raw takeover to another process (gate 1.1) | A real dockerd, BuildKit `h2c`, `docker cp`, Compose |
 | The Docker CLI accepting the server's own `CA:FALSE` certificate as its CA for `127.0.0.1` (gate 1.1) | Other addresses and operator certificates |
@@ -231,11 +233,35 @@ Client verification has four modes:
 | `:required` | yes | only one issued by a configured CA | TLS |
 
 `:request` needs a custom rustls `ClientCertVerifier`. It is safe Rust: it
-accepts the certificate and delegates the TLS 1.3 signature check to rustls. It
-does not check expiry or anything else in the certificate. Naming no CA matters,
-because clients may withhold a certificate that matches none of the names.
-`:request` is what the OTP gateway's accept-anything `verify_fun` with
-`certificate_authorities: false` does today.
+accepts the certificate without parsing it, reads only the certificate's
+SubjectPublicKeyInfo with a small DER reader, and has rustls check the TLS 1.3
+signature against that key (`verify_tls13_signature_with_raw_key`). It does not
+check expiry, version, extensions or anything else in the certificate. Naming
+no CA matters, because clients may withhold a certificate that matches none of
+the names. `:request` is what the OTP gateway's accept-anything `verify_fun`
+with `certificate_authorities: false` does today.
+
+Alternative rejected: rustls's `verify_tls13_signature`, which parses the whole
+certificate with webpki first. Task 1.3 showed it refusing X.509 v1
+certificates (as `openssl x509 -req` without extensions issued before
+OpenSSL 3.2) and certificates with an unknown critical extension, which the
+OTP gateway accepts. The public-key-only check accepted both.
+
+Key types, as measured beside the OTP gateway configuration in task 1.3:
+
+| Key | Server identity | Client certificate in `:request` |
+| --- | --- | --- |
+| ECDSA P-256, P-384 (SEC1 or PKCS#8) | yes | yes |
+| RSA 2048 to 8192 bits, `rsaEncryption` (PKCS#1 or PKCS#8) | yes | yes |
+| Ed25519 | yes (the OTP gateway's loader refuses it) | yes |
+| ECDSA P-521 | no: `Teals.config/1` fails; OTP accepts | sent as no certificate |
+| Ed448, RSA-PSS (`rsassaPss` keys) | no (the OTP gateway's loader refuses them) | sent as no certificate |
+| RSA under 2048 bits | no: `Teals.config/1` fails; OTP accepts | handshake fails |
+
+"Sent as no certificate" means the client finds none of its keys in the
+signature schemes the server lists and sends an empty certificate, so the
+host sees an unauthenticated client. These limits are `ring`'s. Another
+provider would add P-521 at the cost of a different native build.
 
 One listener has one certificate. A gateway serving Incus and Docker clients
 presents the same certificate to both, so it must satisfy both: Incus clients
@@ -376,6 +402,8 @@ released before the host switches.
 - Grant Docker access by an enrolled client certificate with the `docker`
   scope, and close a revoked certificate's Docker streams within the same
   interval as its Incus streams.
+- Refuse `:teals` for an identity key rustls cannot use, and warn about
+  enrolled client keys it cannot verify (migration step 1).
 - Count its revocation bound from the stream owner's exit, as on `:ssl`, and
   document that the TCP close follows within `close_timeout` (decision 6).
 - Give Docker clients the gateway's certificate as their CA, with names that
@@ -408,12 +436,17 @@ For an existing OTP `:ssl` gateway, ending with Docker on that gateway:
    written after its stdin EOF (task 1.1). If it does not, this change returns
    to planning and Docker stays off the gateway. Done: it passed against a
    scripted engine. A real engine and BuildKit remain for step 5.
-1. **Before switching.** Run the gateway's real server identities (the default
-   ECDSA P-384 one and any operator certificate) and enrolled client
-   certificates through `Teals.config/1` and a handshake in `:request` mode.
-   webpki may reject certificates OTP accepts. A rejected client certificate
-   would lock that client out; a rejected server certificate stops the
-   listener.
+1. **Before switching.** Task 1.3 ran every kind of identity and client
+   certificate the gateway produces or accepts; the differences are in the
+   key-type table of decision 7. The host must:
+   - refuse to select `:teals` while its identity has a P-521 or sub-2048-bit
+     RSA key, with an error that names the key, since `Teals.config/1` would
+     fail and stop the listener; the default identity is P-384 and works;
+   - tell operators that clients whose only certificate has a P-521, Ed448,
+     RSA-PSS or sub-2048-bit RSA key lose access after the switch (the `incus`
+     CLI's own certificate is P-384, Docker's documented one RSA-4096);
+   - run its own identity and a sample of enrolled certificates through
+     `Teals.config/1` and a handshake in `:request` mode, as a final check.
 2. **Release the consumer changes** in decision 11. They are
    transport-neutral, so the gateway still runs on `:ssl` with them.
 3. **Switch by configuration.** The host chooses the listener implementation,
@@ -438,9 +471,14 @@ one gateway.
 
 ## Risks / Trade-offs
 
-- **webpki may reject certificates OTP accepts**, including the signature check
-  in `:request` mode → migration step 1 runs the gateway's real certificates
-  before switching.
+- **rustls with `ring` refuses some keys OTP accepts**: P-521 and sub-2048-bit
+  RSA identities, and P-521, Ed448, RSA-PSS and sub-2048-bit RSA client keys
+  (task 1.3) → the host refuses such an identity before switching and warns
+  about such clients (migration step 1). The `:request` check reads only the
+  public key, so certificate shape (version, extensions, validity) does not
+  matter, as on OTP.
+- **The public-key reader is our own DER parsing** of untrusted input → small,
+  safe Rust, fuzzed with the other inputs (task 3.5).
 - **The full transport behaves differently from the gate's prototype** → the
   gate used a minimal transport; the Docker CLI cases in task 1.1 become
   regression tests for the real one, plus a real engine and BuildKit in
