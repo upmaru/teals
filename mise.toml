@@ -17,11 +17,12 @@ description = "Validate all OpenSpec artifacts strictly"
 run = "openspec validate --all --strict --no-interactive"
 
 [tasks.check]
-description = "Format, compile, Credo, cargo fmt and clippy, tests and OpenSpec validation"
+description = "Format, compile, Credo, cargo fmt, clippy and tests, Elixir tests and OpenSpec validation"
 run = [
   "mix format --check-formatted",
   "cargo fmt --manifest-path native/teals_nif/Cargo.toml --check",
   "cargo clippy --manifest-path native/teals_nif/Cargo.toml --locked --all-targets -- -D warnings",
+  "cargo test --manifest-path native/teals_nif/Cargo.toml --locked",
   "mix compile --warnings-as-errors",
   "mix credo --strict",
   "MIX_ENV=test mix do compile --warnings-as-errors + test --warnings-as-errors",

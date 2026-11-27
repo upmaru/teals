@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 rustler = "0.39"
-# rustls (with ring) arrives with the NIF code in task 3.1.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 # A Rust panic must surface as an Erlang exception, never abort the VM.
 [profile.dev]

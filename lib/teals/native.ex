@@ -14,4 +14,9 @@ defmodule Teals.Native do
     force_build: System.get_env("TEALS_BUILD") in ["1", "true"],
     nif_versions: ["2.17"],
     targets: ~w(aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
+
+  # Runs on a dirty CPU scheduler.
+  def config_new(_cert_pem, _key_pem, _verify, _cacerts_pem, _alpn), do: err()
+
+  defp err, do: :erlang.nif_error(:nif_not_loaded)
 end
