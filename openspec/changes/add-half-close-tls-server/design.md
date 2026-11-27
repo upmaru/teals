@@ -109,7 +109,8 @@ lost all such output in an earlier test with a real engine.
 | `:request` verifier inside the NIF, certificate read through `:cowboy_req.cert/1` over TLS (gate 1.1) | Plug's `get_peer_data/1` over TLS |
 | Docker CLI hijacks over rustls with a Cowboy raw takeover to another process (gate 1.1) | A real dockerd, BuildKit `h2c`, `docker cp`, Compose |
 | The Docker CLI accepting the server's own `CA:FALSE` certificate as its CA for `127.0.0.1` (gate 1.1) | Other addresses and operator certificates |
-| ALPN `http/1.1` configured; the Docker CLI offers no ALPN and is accepted (gate 1.1) | ALPN with the `incus` CLI |
+| ALPN `http/1.1` configured; the Docker CLI offers no ALPN and is accepted (gate 1.1) | |
+| The `incus` 7.5.1 CLI against `:request` with ALPN `http/1.1`, beside OTP (task 1.5): it offers no ALPN, presents its own certificate on every authenticated connection, and `remote add --accept-certificate`, `query` and `info` work. Its first two connections in `remote add` end with its own bad-certificate alert, before it fetches the server certificate, on both | Incus WebSockets (exec, console) and a real Incus API behind the endpoint |
 | Active `once`, passive messages and `controlling_process` in the prototype (gate 1.1) | Read EOF arriving while Cowboy still owns the socket (not observed in the gate) |
 | Handshake timings on dirty and normal schedulers | Many connections, memory, load, Linux, x86_64 |
 | `cowboy_websocket` and `cowboy_http` 2.21.0 message handling, read from source | Any WebSocket over the transport; `half_close: false`; the switch in the stream handler |

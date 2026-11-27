@@ -6,7 +6,7 @@ Task 1.1 runs first: if it fails, the change returns to planning.
 - [x] 1.2 Answer the open questions in design.md (license, targets, default `close_timeout`): Apache-2.0; precompiled for `aarch64-apple-darwin` and x86_64/aarch64 Linux gnu; `close_timeout` 1,000 ms, with revocation bounds counted from the owner's exit
 - [x] 1.3 Verify the gateway's real server identities (default and operator) and enrolled client certificates with rustls/webpki in `:request` mode (generated identities and client certificates of every kind, beside an OTP control: the default and common operator identities work; P-521 and RSA-1024 identities fail; webpki's full parse refused X.509 v1 and unknown critical extensions, so `:request` now checks the public key only; see decision 7)
 - [x] 1.4 Pin a current Rust toolchain and Rustler; check whether `strip` still breaks loading on macOS (Rust 1.100.0, Rustler crate 0.39 with Elixir `rustler` 0.38 and `rustler_precompiled` 0.10; stripped NIFs from 1.86 fail on macOS 27 dyld, from 1.100 they load, so release builds are stripped)
-- [ ] 1.5 Check ALPN `http/1.1` against the `incus` CLI with the any-certificate verifier
+- [x] 1.5 Check ALPN `http/1.1` against the `incus` CLI with the any-certificate verifier (Incus 7.5.1 offers no ALPN, presents its certificate, and adds and queries a remote, the same as on OTP)
 
 ## 2. Project
 
