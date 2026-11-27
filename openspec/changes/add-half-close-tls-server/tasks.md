@@ -1,0 +1,59 @@
+## 1. Gates before building
+
+Task 1.1 runs first: if it fails, the change returns to planning.
+
+- [x] 1.1 Docker CLI hijack over rustls, end to end (passed 8/8 in 3 runs against a scripted engine; the CLI accepted the server's own certificate as CA for 127.0.0.1 and offered no ALPN): with the existing NIF prototype and a minimal Ranch transport under `:cowboy_clear`, take over a Docker raw upgrade and relay it to a scripted or disposable engine. The pinned Docker CLI must receive all output written after its stdin EOF for `exec -i` with redirected stdin, `exec` and `run` without stdin, and attach. Also check that the CLI accepts the server's own certificate as its CA for the address it dials, and record its ALPN offer.
+- [ ] 1.2 Answer the open questions in design.md (license, targets, default `close_timeout`)
+- [ ] 1.3 Verify the gateway's real server identities (default and operator) and enrolled client certificates with rustls/webpki in `:request` mode
+- [ ] 1.4 Pin a current Rust toolchain and Rustler; check whether `strip` still breaks loading on macOS
+- [ ] 1.5 Check ALPN `http/1.1` against the `incus` CLI with the any-certificate verifier
+
+## 2. Project
+
+- [ ] 2.1 Create the Mix project, Rust crate, `mise.toml`, README, AGENTS.md, LICENSE and CI
+- [ ] 2.2 Define the canonical check (format, compile with warnings as errors, Credo, `cargo fmt`/`clippy`, tests, OpenSpec validation)
+
+## 3. NIF
+
+- [ ] 3.1 Configuration handle with certificate, key, the four client verification modes and ALPN
+- [ ] 3.2 `feed`, `encrypt`, `close_write`, peer certificate and negotiated protocol, without unsafe code
+- [ ] 3.3 Regression tests: input after `close_notify` does not spin, no write after our `close_notify`, buffers drained
+- [ ] 3.4 `panic = "unwind"` in every profile, checked by the canonical check; a test-only forced panic surfaces as an exception while another connection keeps working
+- [ ] 3.5 `cargo-fuzz` targets for handshake and record input, including after `close_notify`: bounded run in CI, longer run before release
+- [ ] 3.6 NIF tests under AddressSanitizer in CI
+
+## 4. Core library
+
+- [ ] 4.1 Connection and writer processes, handshake with timeout, passive `recv`
+- [ ] 4.2 Chunked, ordered, bounded `send` with `send_timeout` and several callers, including callers that do not own the socket
+- [ ] 4.3 Half-close, truncation, `shutdown` and `close` bounded by `close_timeout`
+- [ ] 4.4 Active modes, read EOF delivered once per arm, `controlling_process`, owner exit flushing, and connection failure
+- [ ] 4.5 `half_close: false`, including when set after read EOF
+
+## 5. Interoperability tests
+
+- [ ] 5.1 Go client cases: reply after EOF, data before EOF, two-way load, reverse order, truncation, later peer close
+- [ ] 5.2 Client certificate cases for every mode, including `incus` and Docker CLIs and expired certificates
+- [ ] 5.3 KeyUpdate before and after half-close; corrupted and trailing records
+- [ ] 5.4 Many connections: memory per connection, handshake load, long run
+
+## 6. Ranch and Cowboy
+
+- [ ] 6.1 `Teals.Ranch` for TCP and Unix listeners, with the optional dependency checked absent and present, and the `buffer` and ignored options
+- [ ] 6.2 `Teals.Cowboy.StreamHandler`, with the certificate checked through Cowboy and Plug over TLS
+- [ ] 6.3 Raw takeover with EOF before and after it, to another process and in the same process; zero linger keeps the full response; the Docker CLI cases of task 1.1 as regression tests
+- [ ] 6.4 `cowboy_websocket` through Plug: frames, pause and resume, `close_notify` before and after takeover, server Close frame delivered on exit, and the documented result without the stream handler
+- [ ] 6.5 One listener with HTTP, WebSocket and raw takeover traffic at once
+
+## 7. Consumer acceptance (owned by the consumers, run against this library)
+
+- [ ] 7.1 Incus gateway library: raw relay matches `transport.messages()` and keeps half-close, and its drain deadline after the first end of stream no longer cuts an open direction that is still moving data; SFTP and NBD through it, with traffic continuing well past 5 s after each side ends first
+- [ ] 7.2 Docker relay library: Cowboy stream matches `transport.messages()` and keeps writing after read EOF
+- [ ] 7.3 Host listener switchable between `:ssl` and `:teals`, with Docker's paths mounted on it for `docker`-scoped certificates only under `:teals`; then the acceptance list in the design's migration step 5, rollback, and revocation closing Docker and Incus streams in time
+
+## 8. Packaging
+
+- [ ] 8.1 `rustler_precompiled` build matrix and checksums
+- [ ] 8.2 `cargo deny` and dependency updates in CI
+- [ ] 8.3 Test on Linux and each published target
+- [ ] 8.4 Publish only with the maintainer's authorization

@@ -1,0 +1,10 @@
+schema: spec-driven
+context: |
+  teals is an Elixir library, OTP application :teals, modules Teals.*. It is
+  a TLS 1.3 server whose protocol work is done by rustls through a Rustler
+  NIF, while Elixir owns the socket. Its reason to exist is half-close: the
+  peer's close_notify ends only the read direction. It is a library: loading
+  or starting it never creates processes or listeners. Ranch and Cowboy
+  support is optional. Never implement TLS protocol logic or cryptography
+  here. Keep evidence honest: say which behavior has been tested, on which
+  platform, and which has not.
