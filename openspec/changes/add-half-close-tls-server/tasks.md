@@ -10,8 +10,8 @@ Task 1.1 runs first: if it fails, the change returns to planning.
 
 ## 2. Project
 
-- [ ] 2.1 Create the Mix project, Rust crate, `mise.toml`, README, AGENTS.md, LICENSE and CI
-- [ ] 2.2 Define the canonical check (format, compile with warnings as errors, Credo, `cargo fmt`/`clippy`, tests, OpenSpec validation)
+- [x] 2.1 Create the Mix project, Rust crate, `mise.toml`, README, AGENTS.md, LICENSE and CI
+- [x] 2.2 Define the canonical check (format, compile with warnings as errors, Credo, `cargo fmt`/`clippy`, tests, OpenSpec validation)
 
 ## 3. NIF
 

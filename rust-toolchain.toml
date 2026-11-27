@@ -1,0 +1,6 @@
+# Task 1.4 of add-half-close-tls-server pins a current toolchain; 1.86 is the
+# one the prototypes were built and tested with.
+[toolchain]
+channel = "1.86.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

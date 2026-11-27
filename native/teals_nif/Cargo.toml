@@ -1,0 +1,23 @@
+[package]
+name = "teals_nif"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.86"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rustler = "0.37"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+# A Rust panic must surface as an Erlang exception, never abort the VM.
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+# macOS 27 dyld rejected a stripped cdylib from Rust 1.86 (task 1.4 rechecks).
+strip = false
