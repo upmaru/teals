@@ -383,6 +383,138 @@ defmodule Teals.ConnectionTest do
     end
   end
 
+  describe "half-close" do
+    test "the peer's close_notify ends only reading, and none goes back", ctx do
+      {socket, tls} = open(ctx)
+      :ok = :ssl.send(tls, "request")
+      # OTP's close with a downgrade timeout sends close_notify, then waits
+      # for ours: it gets it only if the server closes its write side. Only
+      # the socket's owner may downgrade it.
+      client =
+        Task.async(fn ->
+          receive do: (:go -> :ok)
+          :ssl.close(tls, {self(), 500})
+        end)
+
+      :ok = :ssl.controlling_process(tls, client.pid)
+      send(client.pid, :go)
+
+      assert Teals.recv(socket, 0, 5000) == {:ok, "request"}
+      assert Teals.recv(socket, 0, 5000) == {:error, :read_closed}
+      # No close_notify came back. (OTP's downgrade overruns its timeout if
+      # data arrives meanwhile, so the server writes only after it ends.)
+      assert Task.await(client) == {:error, :timeout}
+
+      # OTP then closed TCP: a FIN after close_notify leaves writing open.
+      Process.sleep(100)
+      assert Teals.recv(socket, 0, 1000) == {:error, :read_closed}
+      assert Teals.send(socket, "reply") == :ok
+      assert Process.alive?(socket.pid)
+    end
+
+    test "shutdown(:write) sends close_notify after earlier sends, and reading goes on", ctx do
+      {socket, tls} = open(ctx)
+      size = 4 * 1024 * 1024
+      down = :crypto.strong_rand_bytes(size)
+      up = :crypto.strong_rand_bytes(size)
+
+      # The peer reads nothing yet, so the send waits and shutdown waits
+      # behind it.
+      sender = Task.async(fn -> Teals.send(socket, down) end)
+      Process.sleep(100)
+      closer = Task.async(fn -> Teals.shutdown(socket, :write) end)
+      assert Task.yield(closer, 200) == nil
+
+      client =
+        Task.async(fn ->
+          :ok = :ssl.send(tls, up)
+          data = ssl_recv_all(tls, size)
+          {data, :ssl.recv(tls, 0, 5000)}
+        end)
+
+      assert recv_all(socket, size) == up
+      assert Task.await(sender) == :ok
+      assert Task.await(closer) == :ok
+      assert Task.await(client, 10_000) == {down, {:error, :closed}}
+      assert Teals.send(socket, "late") == {:error, :write_closed}
+      assert Teals.shutdown(socket, :write) == :ok
+    end
+
+    test "after shutdown(:write) the TCP write side ends, and the peer's close_notify closes",
+         ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.shutdown(socket, :write) == :ok
+
+      # The client receives close_notify, answers with its own and is left
+      # with the TCP socket, which then reads EOF.
+      assert {:ok, tcp} = :ssl.close(tls, {self(), 5000})
+      assert :gen_tcp.recv(tcp, 0, 5000) == {:error, :closed}
+      assert Teals.recv(socket, 0, 5000) == {:error, :closed}
+    end
+
+    test "shutdown(:read) stops reading and leaves writing open", ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.shutdown(socket, :read) == :ok
+      :ok = :ssl.send(tls, "ignored")
+      assert Teals.recv(socket, 0, 1000) == {:error, :closed}
+      assert Teals.send(socket, "still here") == :ok
+      assert ssl_recv_all(tls, 10) == "still here"
+    end
+  end
+
+  describe "close" do
+    test "delivers queued data, then close_notify, from any process", ctx do
+      {socket, tls} = open(ctx)
+      ref = Process.monitor(socket.pid)
+      size = 2 * 1024 * 1024
+      payload = :crypto.strong_rand_bytes(size)
+      client = Task.async(fn -> {ssl_recv_all(tls, size), :ssl.recv(tls, 0, 5000)} end)
+
+      assert Teals.send(socket, payload) == :ok
+      assert Task.async(fn -> Teals.close(socket) end) |> Task.await() == :ok
+      assert_receive {:DOWN, ^ref, :process, _, :normal}, 5000
+      assert Task.await(client) == {payload, {:error, :closed}}
+
+      assert Teals.close(socket) == :ok
+      assert Teals.send(socket, "x") == {:error, :closed}
+      assert Teals.shutdown(socket, :write) == {:error, :closed}
+    end
+
+    test "returns within close_timeout when the peer does not read", ctx do
+      client = connect(ctx.port)
+      {:ok, tcp} = :gen_tcp.accept(ctx.listen, 5000)
+      {:ok, socket} = Teals.handshake(tcp, config(close_timeout: 300), 5000)
+      {:ok, tls} = Task.await(client)
+      ref = Process.monitor(socket.pid)
+
+      sender =
+        Task.async(fn -> Teals.send(socket, :crypto.strong_rand_bytes(32 * 1024 * 1024)) end)
+
+      assert Task.yield(sender, 300) == nil
+
+      started = System.monotonic_time(:millisecond)
+      assert Teals.close(socket) == :ok
+      assert (System.monotonic_time(:millisecond) - started) in 300..1000
+      assert Task.await(sender) == {:error, :closed}
+      assert_receive {:DOWN, ^ref, :process, _, :normal}, 1000
+      assert {:error, _} = drain(tls)
+    end
+
+    test "answers a waiting recv with :closed", ctx do
+      {socket, _tls} = open(ctx)
+      test = self()
+
+      # Only the owner may recv, so close from another process while it waits.
+      spawn(fn ->
+        Process.sleep(100)
+        send(test, {:closed, Teals.close(socket)})
+      end)
+
+      assert Teals.recv(socket, 0, 5000) == {:error, :closed}
+      assert_receive {:closed, :ok}, 5000
+    end
+  end
+
   # Reads until the connection ends, returning how it ended.
   defp drain(tls) do
     case :ssl.recv(tls, 0, 5000) do

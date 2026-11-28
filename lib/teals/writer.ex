@@ -20,8 +20,19 @@ defmodule Teals.Writer do
     :ok
   end
 
+  # Shuts down the TCP write side after everything written before.
+  @spec shutdown(pid()) :: :ok
+  def shutdown(writer) do
+    send(writer, :shutdown)
+    :ok
+  end
+
   defp loop(connection, tcp) do
     receive do
+      :shutdown ->
+        :gen_tcp.shutdown(tcp, :write)
+        loop(connection, tcp)
+
       {:write, data} ->
         case :gen_tcp.send(tcp, data) do
           :ok ->

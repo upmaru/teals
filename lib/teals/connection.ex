@@ -50,7 +50,9 @@ defmodule Teals.Connection do
     queued: 0,
     # Waiting sends, oldest first: {from, plaintext not yet encrypted, timer}.
     sends: :queue.new(),
-    # :open, or {:error, reason} once the writer failed.
+    # :open; :closing once shutdown(:write) waits behind earlier sends;
+    # :closed once close_notify is queued; {:error, reason} once the writer
+    # failed.
     write: :open,
     send_timeout: :infinity,
     send_timeout_close: false
@@ -65,6 +67,8 @@ defmodule Teals.Connection do
   def recv(pid, length, timeout), do: call(pid, {:recv, length, timeout})
   def send_data(pid, data), do: call(pid, {:send, data})
   def setopts(pid, opts), do: call(pid, {:setopts, opts})
+  def shutdown(pid, how), do: call(pid, {:shutdown, how})
+  def close(pid), do: call(pid, :close)
   def peercert(pid), do: call(pid, :peercert)
   def negotiated_protocol(pid), do: call(pid, :negotiated_protocol)
 
@@ -137,11 +141,41 @@ defmodule Teals.Connection do
   def handle_call({:send, _data}, _from, %{write: {:error, _}} = state),
     do: {:reply, {:error, :closed}, state}
 
+  def handle_call({:send, _data}, _from, %{write: write} = state) when write != :open,
+    do: {:reply, {:error, :write_closed}, state}
+
   def handle_call({:send, <<>>}, _from, state), do: {:reply, :ok, state}
 
   def handle_call({:send, data}, from, state) do
     sends = :queue.in({from, data, send_timer(state)}, state.sends)
     {:noreply, pump(%{state | sends: sends})}
+  end
+
+  def handle_call({:shutdown, :read_write}, from, state) do
+    handle_call({:shutdown, :write}, from, shut_read(state))
+  end
+
+  def handle_call({:shutdown, :read}, _from, state), do: {:reply, :ok, shut_read(state)}
+
+  # close_notify goes after every send that arrived first; the caller is
+  # answered once it is queued.
+  def handle_call({:shutdown, :write}, from, %{write: :open} = state) do
+    sends = :queue.in({:shutdown, from}, state.sends)
+    {:noreply, pump(%{state | sends: sends, write: :closing})}
+  end
+
+  def handle_call({:shutdown, :write}, _from, %{write: {:error, _}} = state),
+    do: {:reply, {:error, :closed}, state}
+
+  def handle_call({:shutdown, :write}, _from, state), do: {:reply, :ok, state}
+
+  # Accepts nothing more, gives the writer until close_timeout to send what is
+  # queued and close_notify, then closes the socket.
+  def handle_call(:close, _from, state) do
+    state = reply_waiting(state, {:error, :closed})
+    state = if state.write in [:open, :closing], do: shut_write(state), else: state
+    state = flush(state, now() + state.config.close_timeout)
+    {:stop, :normal, :ok, close_socket(state)}
   end
 
   def handle_call({:setopts, opts}, _from, state) do
@@ -162,6 +196,10 @@ defmodule Teals.Connection do
   def handle_call(:negotiated_protocol, _from, state), do: {:reply, {:ok, state.alpn}, state}
 
   @impl true
+  # Input after shutdown(:read) is dropped.
+  def handle_info({:tcp, tcp, _data}, %{tcp: tcp, read: :closed} = state),
+    do: {:noreply, %{state | armed: false}}
+
   def handle_info({:tcp, tcp, data}, %{tcp: tcp} = state) do
     case feed(%{state | armed: false}, data) do
       {:ok, state} -> {:noreply, progress(state)}
@@ -205,7 +243,7 @@ defmodule Teals.Connection do
 
         # As :gen_tcp does, close at once: the peer is not reading.
         if state.send_timeout_close,
-          do: {:stop, :normal, close(reply_waiting(state, {:error, :closed}))},
+          do: {:stop, :normal, close_socket(reply_waiting(state, {:error, :closed}))},
           else: {:noreply, pump(state)}
     end
   end
@@ -229,7 +267,7 @@ defmodule Teals.Connection do
   # The owner is gone: close at once, and senders that are not the owner get
   # :closed. (Flushing what was sent comes with the rest of closing.)
   def handle_info({:DOWN, _ref, :process, owner, _reason}, %{owner: owner} = state) do
-    {:stop, :normal, close(reply_waiting(state, {:error, :closed}))}
+    {:stop, :normal, close_socket(reply_waiting(state, {:error, :closed}))}
   end
 
   # Stale timers and a finished writer.
@@ -322,7 +360,16 @@ defmodule Teals.Connection do
     do: {:reply, {:ok, buffer}, %{state | buffer: <<>>}}
 
   defp read_error(%{read: {:error, reason}}), do: reason
+  # Both directions have ended.
+  defp read_error(%{read: :read_closed, write: write}) when write != :open, do: :closed
   defp read_error(%{read: read}), do: read
+
+  # shutdown(:read): reading stops, input already read is dropped, and recv
+  # reports :closed. TCP's own read side stays open: shutting it down makes
+  # some kernels reset the connection when the peer sends, which would end
+  # writing too.
+  defp shut_read(%{read: :closed} = state), do: state
+  defp shut_read(state), do: serve(%{state | read: :closed, buffer: <<>>})
 
   defp arm(%{armed: true} = state), do: state
 
@@ -350,6 +397,10 @@ defmodule Teals.Connection do
     case :queue.out(state.sends) do
       {:empty, _} ->
         state
+
+      {{:value, {:shutdown, from}}, sends} ->
+        GenServer.reply(from, :ok)
+        pump(shut_write(%{state | sends: sends}))
 
       {{:value, {from, data, timer}}, sends} ->
         cancel_send_timer(timer)
@@ -403,12 +454,26 @@ defmodule Teals.Connection do
   defp timed_out?(_send, _token), do: false
 
   defp reply_sends(state, reply) do
-    for {from, _data, timer} <- :queue.to_list(state.sends) do
-      cancel_send_timer(timer)
-      GenServer.reply(from, reply)
+    for send <- :queue.to_list(state.sends) do
+      case send do
+        {:shutdown, from} ->
+          GenServer.reply(from, reply)
+
+        {from, _data, timer} ->
+          cancel_send_timer(timer)
+          GenServer.reply(from, reply)
+      end
     end
 
     %{state | sends: :queue.new()}
+  end
+
+  # Queues close_notify after everything written so far; the writer shuts
+  # down the TCP write side once it has sent it.
+  defp shut_write(state) do
+    state = write(state, Native.close_write(state.conn))
+    Writer.shutdown(state.writer)
+    %{state | write: :closed}
   end
 
   # Answers the handshake, a waiting recv and every waiting send.
@@ -450,10 +515,14 @@ defmodule Teals.Connection do
     state = reply_waiting(state, {:error, reason})
     deadline = now() + state.config.close_timeout
     state = flush(state, deadline)
-    {:stop, :normal, close(state)}
+    {:stop, :normal, close_socket(state)}
   end
 
-  defp flush(%{queued: queued} = state, _deadline) when queued <= 0, do: state
+  # Waits, until the deadline, for the writer to send what is queued and for
+  # the port to hand it to the kernel. The kernel delivers the rest after the
+  # socket closes.
+  defp flush(%{queued: queued} = state, deadline) when queued <= 0,
+    do: drain_port(state, deadline)
 
   defp flush(%{writer: writer} = state, deadline) do
     receive do
@@ -464,7 +533,17 @@ defmodule Teals.Connection do
     end
   end
 
-  defp close(state) do
+  # The port reports no event when its queue empties, so poll.
+  defp drain_port(state, deadline) do
+    if send_pending?(state.tcp) and now() < deadline do
+      Process.sleep(min(10, max(deadline - now(), 0)))
+      drain_port(state, deadline)
+    else
+      state
+    end
+  end
+
+  defp close_socket(state) do
     if state.writer do
       Process.unlink(state.writer)
       Process.exit(state.writer, :kill)

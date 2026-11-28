@@ -5,9 +5,9 @@ defmodule Teals do
 
   The library is being built from the OpenSpec change
   `add-half-close-tls-server`. So far it provides `config/1`, `handshake/3`
-  on an accepted TCP socket, passive `recv/3`, and `send/2` from any process;
-  closing, active mode, the Ranch transport and the Cowboy stream handler
-  follow.
+  on an accepted TCP socket, passive `recv/3`, `send/2` from any process,
+  half-close with `shutdown/2`, and bounded `close/1`; active mode, the Ranch
+  transport and the Cowboy stream handler follow.
 
   ## Connections
 
@@ -211,6 +211,40 @@ defmodule Teals do
   @spec send(Socket.t(), iodata()) :: :ok | {:error, term()}
   def send(%Socket{pid: pid}, data) when is_binary(data) or is_list(data) do
     Connection.send_data(pid, IO.iodata_to_binary(data))
+  end
+
+  @doc """
+  Ends one or both directions. Any process may call it.
+
+    * `:write` - sends `close_notify` after every send that arrived first,
+      then shuts down the TCP write side once it has gone out. Receiving goes
+      on; later sends return `{:error, :write_closed}`. Once the peer's
+      `close_notify` arrives too, `recv/3` reports `{:error, :closed}`.
+    * `:read` - drops further input; `recv/3` then reports
+      `{:error, :closed}`.
+    * `:read_write` - both.
+
+  The connection stays until `close/1` or the owner's exit.
+  """
+  @spec shutdown(Socket.t(), :read | :write | :read_write) :: :ok | {:error, :closed}
+  def shutdown(%Socket{pid: pid}, how) when how in [:read, :write, :read_write],
+    do: Connection.shutdown(pid, how)
+
+  @doc """
+  Closes the connection. Any process may call it.
+
+  It accepts no more data and answers waiting calls with `{:error, :closed}`,
+  sends what is already queued and then `close_notify` (unless the write side
+  is already shut down), and closes the TCP socket. It returns within the
+  configuration's `close_timeout`: if the peer does not read, what is still
+  queued is dropped and the connection is reset.
+  """
+  @spec close(Socket.t()) :: :ok
+  def close(%Socket{pid: pid}) do
+    case Connection.close(pid) do
+      :ok -> :ok
+      {:error, :closed} -> :ok
+    end
   end
 
   @doc """
