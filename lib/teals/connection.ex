@@ -9,12 +9,20 @@ defmodule Teals.Connection do
   # `active: :once` read at a time, and fed to the NIF in chunks of at most
   # 64 KiB. Plaintext that arrives beyond what a recv asked for stays in the
   # buffer for the next one.
+  #
+  # A send takes the caller's whole binary. Sends are served in arrival order,
+  # each encrypted in 64 KiB chunks while the writer holds less than 512 KiB
+  # of ciphertext, and a caller is answered when its last chunk is queued, so
+  # one send's bytes never mix with another's and memory stays bounded while
+  # the peer is slow. Reading goes on meanwhile.
 
   use GenServer
 
   alias Teals.{Native, Socket, Writer}
 
   @max_input 64 * 1024
+  @chunk 64 * 1024
+  @mark 512 * 1024
 
   defstruct [
     :owner,
@@ -39,7 +47,13 @@ defmodule Teals.Connection do
     # Whether an `active: :once` read is pending on the TCP socket.
     armed: false,
     # Ciphertext handed to the writer and not yet sent.
-    queued: 0
+    queued: 0,
+    # Waiting sends, oldest first: {from, plaintext not yet encrypted, timer}.
+    sends: :queue.new(),
+    # :open, or {:error, reason} once the writer failed.
+    write: :open,
+    send_timeout: :infinity,
+    send_timeout_close: false
   ]
 
   ## API, called through Teals
@@ -49,6 +63,8 @@ defmodule Teals.Connection do
 
   def handshake(pid, tcp, timeout), do: call(pid, {:handshake, tcp, timeout})
   def recv(pid, length, timeout), do: call(pid, {:recv, length, timeout})
+  def send_data(pid, data), do: call(pid, {:send, data})
+  def setopts(pid, opts), do: call(pid, {:setopts, opts})
   def peercert(pid), do: call(pid, :peercert)
   def negotiated_protocol(pid), do: call(pid, :negotiated_protocol)
 
@@ -118,6 +134,23 @@ defmodule Teals.Connection do
     end
   end
 
+  def handle_call({:send, _data}, _from, %{write: {:error, _}} = state),
+    do: {:reply, {:error, :closed}, state}
+
+  def handle_call({:send, <<>>}, _from, state), do: {:reply, :ok, state}
+
+  def handle_call({:send, data}, from, state) do
+    sends = :queue.in({from, data, send_timer(state)}, state.sends)
+    {:noreply, pump(%{state | sends: sends})}
+  end
+
+  def handle_call({:setopts, opts}, _from, state) do
+    case Enum.reduce_while(opts, {:ok, state}, &setopt/2) do
+      {:ok, state} -> {:reply, :ok, state}
+      :error -> {:reply, {:error, :einval}, state}
+    end
+  end
+
   def handle_call(:peercert, _from, %{peercert: nil} = state),
     do: {:reply, {:error, :no_peercert}, state}
 
@@ -161,22 +194,45 @@ defmodule Teals.Connection do
     {:noreply, %{state | recv: nil}}
   end
 
+  def handle_info({:send_timeout, token}, state) do
+    case take_send(state.sends, token) do
+      nil ->
+        {:noreply, state}
+
+      {{from, _data, _timer}, sends} ->
+        GenServer.reply(from, {:error, :timeout})
+        state = %{state | sends: sends}
+
+        # As :gen_tcp does, close at once: the peer is not reading.
+        if state.send_timeout_close,
+          do: {:stop, :normal, close(reply_waiting(state, {:error, :closed}))},
+          else: {:noreply, pump(state)}
+    end
+  end
+
   def handle_info({:written, writer, bytes}, %{writer: writer} = state),
-    do: {:noreply, %{state | queued: state.queued - bytes}}
+    do: {:noreply, pump(%{state | queued: state.queued - bytes})}
 
   def handle_info({:write_error, writer, reason}, %{writer: writer, phase: :handshaking} = state),
     do: fail(state, reason)
 
+  # Writing failed (the peer reset, say): waiting sends get the reason, later
+  # ones :closed. Reading goes on.
+  def handle_info({:write_error, writer, reason}, %{writer: writer} = state) do
+    state = reply_sends(state, {:error, reason})
+    {:noreply, %{state | write: {:error, reason}}}
+  end
+
   def handle_info({:EXIT, writer, reason}, %{writer: writer} = state) when reason != :normal,
     do: fail(state, {:writer, reason})
 
-  # The owner is gone: close at once. (Flushing what it sent comes with the
-  # rest of closing.)
+  # The owner is gone: close at once, and senders that are not the owner get
+  # :closed. (Flushing what was sent comes with the rest of closing.)
   def handle_info({:DOWN, _ref, :process, owner, _reason}, %{owner: owner} = state) do
-    {:stop, :normal, close(state)}
+    {:stop, :normal, close(reply_waiting(state, {:error, :closed}))}
   end
 
-  # Stale timers, a finished writer, a failed write after the handshake.
+  # Stale timers and a finished writer.
   def handle_info(_message, state), do: {:noreply, state}
 
   ## Reading
@@ -286,14 +342,81 @@ defmodule Teals.Connection do
     %{state | queued: state.queued + byte_size(ciphertext)}
   end
 
-  # A failure ends the connection: whoever waits gets the reason, the writer
-  # has until close_timeout to send what is queued (such as the alert), and
-  # the socket closes.
-  defp fail(state, reason) do
+  # Encrypts the oldest send's next chunk while the writer is below the mark.
+  # Each queued chunk is progress and restarts that send's timer.
+  defp pump(%{queued: queued} = state) when queued >= @mark, do: state
+
+  defp pump(state) do
+    case :queue.out(state.sends) do
+      {:empty, _} ->
+        state
+
+      {{:value, {from, data, timer}}, sends} ->
+        cancel_send_timer(timer)
+        {chunk, rest} = split(data)
+
+        case Native.encrypt(state.conn, chunk) do
+          {:ok, ciphertext} when rest == <<>> ->
+            GenServer.reply(from, :ok)
+            pump(%{write(state, ciphertext) | sends: sends})
+
+          {:ok, ciphertext} ->
+            sends = :queue.in_r({from, rest, send_timer(state)}, sends)
+            pump(%{write(state, ciphertext) | sends: sends})
+
+          {:error, reason} ->
+            GenServer.reply(from, {:error, reason})
+            pump(%{state | sends: sends})
+        end
+    end
+  end
+
+  defp split(data) when byte_size(data) > @chunk do
+    <<chunk::binary-size(@chunk), rest::binary>> = data
+    {chunk, rest}
+  end
+
+  defp split(data), do: {data, <<>>}
+
+  # A timer carries its own token, so a cancelled timer's message, already
+  # delivered, never times out the send that restarted it.
+  defp send_timer(%{send_timeout: :infinity}), do: nil
+
+  defp send_timer(state) do
+    token = make_ref()
+    {token, Process.send_after(self(), {:send_timeout, token}, state.send_timeout)}
+  end
+
+  defp cancel_send_timer(nil), do: :ok
+  defp cancel_send_timer({_token, timer}), do: cancel(timer)
+
+  defp take_send(sends, token) do
+    {before, rest} = Enum.split_while(:queue.to_list(sends), &(not timed_out?(&1, token)))
+
+    case rest do
+      [send | rest] -> {send, :queue.from_list(before ++ rest)}
+      [] -> nil
+    end
+  end
+
+  defp timed_out?({_from, _data, {token, _timer}}, token), do: true
+  defp timed_out?(_send, _token), do: false
+
+  defp reply_sends(state, reply) do
+    for {from, _data, timer} <- :queue.to_list(state.sends) do
+      cancel_send_timer(timer)
+      GenServer.reply(from, reply)
+    end
+
+    %{state | sends: :queue.new()}
+  end
+
+  # Answers the handshake, a waiting recv and every waiting send.
+  defp reply_waiting(state, reply) do
     case state.handshake do
       {from, timer} ->
         cancel(timer)
-        GenServer.reply(from, {:error, reason})
+        GenServer.reply(from, reply)
 
       nil ->
         :ok
@@ -302,14 +425,31 @@ defmodule Teals.Connection do
     case state.recv do
       {from, _length, {_ref, timer}} ->
         cancel(timer)
-        GenServer.reply(from, {:error, reason})
+        GenServer.reply(from, reply)
 
       nil ->
         :ok
     end
 
+    reply_sends(%{state | handshake: nil, recv: nil}, reply)
+  end
+
+  defp setopt({:send_timeout, timeout}, {:ok, state})
+       when timeout == :infinity or (is_integer(timeout) and timeout >= 0),
+       do: {:cont, {:ok, %{state | send_timeout: timeout}}}
+
+  defp setopt({:send_timeout_close, close}, {:ok, state}) when is_boolean(close),
+    do: {:cont, {:ok, %{state | send_timeout_close: close}}}
+
+  defp setopt(_opt, _acc), do: {:halt, :error}
+
+  # A failure ends the connection: whoever waits gets the reason, the writer
+  # has until close_timeout to send what is queued (such as the alert), and
+  # the socket closes.
+  defp fail(state, reason) do
+    state = reply_waiting(state, {:error, reason})
     deadline = now() + state.config.close_timeout
-    state = flush(%{state | handshake: nil, recv: nil}, deadline)
+    state = flush(state, deadline)
     {:stop, :normal, close(state)}
   end
 
@@ -325,14 +465,26 @@ defmodule Teals.Connection do
   end
 
   defp close(state) do
-    if state.tcp, do: :gen_tcp.close(state.tcp)
-
     if state.writer do
       Process.unlink(state.writer)
       Process.exit(state.writer, :kill)
     end
 
+    if state.tcp do
+      # :gen_tcp.close waits for unsent data to drain, for as long as the peer
+      # keeps taking some. Ciphertext still queued here is abandoned, so close
+      # at once instead, which resets the connection.
+      if state.queued > 0 or send_pending?(state.tcp),
+        do: :inet.setopts(state.tcp, linger: {true, 0})
+
+      :gen_tcp.close(state.tcp)
+    end
+
     %{state | tcp: nil, writer: nil}
+  end
+
+  defp send_pending?(tcp) do
+    match?({:ok, [send_pend: pending]} when pending > 0, :inet.getstat(tcp, [:send_pend]))
   end
 
   ## Timers

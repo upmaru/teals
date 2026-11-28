@@ -250,6 +250,147 @@ defmodule Teals.ConnectionTest do
     end
   end
 
+  defp ssl_recv_all(tls, size, acc \\ []) do
+    if size == 0 do
+      IO.iodata_to_binary(acc)
+    else
+      {:ok, data} = :ssl.recv(tls, 0, 10_000)
+      ssl_recv_all(tls, size - byte_size(data), [acc | data])
+    end
+  end
+
+  defp queued(socket), do: :sys.get_state(socket.pid).queued
+
+  describe "send" do
+    test "any process may send, in order", ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.send(socket, "from the owner, ") == :ok
+      assert Task.async(fn -> Teals.send(socket, ["from ", "a task"]) end) |> Task.await() == :ok
+      assert ssl_recv_all(tls, 27) == "from the owner, from a task"
+    end
+
+    test "both sides move 32 MiB while the peer reads only after writing", ctx do
+      {socket, tls} = open(ctx)
+      size = 32 * 1024 * 1024
+      up = :crypto.strong_rand_bytes(size)
+      down = :crypto.strong_rand_bytes(size)
+
+      client =
+        Task.async(fn ->
+          :ok = :ssl.send(tls, up)
+          ssl_recv_all(tls, size)
+        end)
+
+      # The send waits on the peer, which waits on our reading.
+      sender = Task.async(fn -> Teals.send(socket, down) end)
+      assert recv_all(socket, size) == up
+      assert Task.await(sender, 30_000) == :ok
+      assert Task.await(client, 30_000) == down
+    end
+
+    test "blocks near the mark while the peer does not read", ctx do
+      {socket, tls} = open(ctx)
+      payload = :crypto.strong_rand_bytes(32 * 1024 * 1024)
+      sender = Task.async(fn -> Teals.send(socket, payload) end)
+
+      assert Task.yield(sender, 500) == nil
+      # Below the 512 KiB mark plus the one chunk that crosses it.
+      assert queued(socket) < 512 * 1024 + 64 * 1024 + 256
+
+      assert ssl_recv_all(tls, byte_size(payload)) == payload
+      assert Task.await(sender) == :ok
+    end
+
+    test "concurrent sends never interleave", ctx do
+      {socket, tls} = open(ctx)
+      size = 1024 * 1024
+
+      senders =
+        for byte <- 1..4 do
+          Task.async(fn -> Teals.send(socket, :binary.copy(<<byte>>, size)) end)
+        end
+
+      data = ssl_recv_all(tls, 4 * size)
+      assert Enum.map(senders, &Task.await/1) == [:ok, :ok, :ok, :ok]
+
+      for byte <- 1..4 do
+        {start, 1} = :binary.match(data, <<byte>>)
+        assert binary_part(data, start, size) == :binary.copy(<<byte>>, size)
+      end
+    end
+
+    test "times out without progress, and the connection stays", ctx do
+      {socket, _tls} = open(ctx)
+      assert Teals.setopts(socket, send_timeout: 200) == :ok
+
+      started = System.monotonic_time(:millisecond)
+      assert Teals.send(socket, :crypto.strong_rand_bytes(32 * 1024 * 1024)) == {:error, :timeout}
+      assert System.monotonic_time(:millisecond) - started < 5000
+      assert Process.alive?(socket.pid)
+      assert Teals.send(socket, "more") == {:error, :timeout}
+    end
+
+    test "send_timeout_close closes the connection on a timeout", ctx do
+      {socket, tls} = open(ctx)
+      ref = Process.monitor(socket.pid)
+
+      setter =
+        Task.async(fn -> Teals.setopts(socket, send_timeout: 200, send_timeout_close: true) end)
+
+      assert Task.await(setter) == :ok
+
+      assert Teals.send(socket, :crypto.strong_rand_bytes(32 * 1024 * 1024)) == {:error, :timeout}
+      assert_receive {:DOWN, ^ref, :process, _, :normal}, 5000
+      assert Teals.send(socket, "more") == {:error, :closed}
+      assert {:error, _} = drain(tls)
+    end
+
+    test "a sender that is not the owner gets :closed when the owner exits", ctx do
+      client = connect(ctx.port)
+      {:ok, tcp} = :gen_tcp.accept(ctx.listen, 5000)
+      config = config()
+      test = self()
+
+      owner =
+        spawn(fn ->
+          receive do: (:go -> :ok)
+          {:ok, socket} = Teals.handshake(tcp, config, 5000)
+          send(test, {:socket, socket})
+          receive do: (:exit -> :ok)
+        end)
+
+      :ok = :gen_tcp.controlling_process(tcp, owner)
+      send(owner, :go)
+      assert_receive {:socket, socket}, 5000
+      {:ok, _tls} = Task.await(client)
+
+      sender =
+        Task.async(fn -> Teals.send(socket, :crypto.strong_rand_bytes(32 * 1024 * 1024)) end)
+
+      assert Task.yield(sender, 300) == nil
+      send(owner, :exit)
+      assert Task.await(sender) == {:error, :closed}
+    end
+
+    test "setopts takes send_timeout and send_timeout_close only", ctx do
+      {socket, _tls} = open(ctx)
+      assert Teals.setopts(socket, send_timeout: :infinity, send_timeout_close: false) == :ok
+      assert Teals.setopts(socket, send_timeout: -1) == {:error, :einval}
+      assert Teals.setopts(socket, send_timeout_close: :yes) == {:error, :einval}
+      assert Teals.setopts(socket, send_timeout: 100, nodelay: true) == {:error, :einval}
+      # Nothing was set by the refused call.
+      assert :sys.get_state(socket.pid).send_timeout == :infinity
+    end
+  end
+
+  # Reads until the connection ends, returning how it ended.
+  defp drain(tls) do
+    case :ssl.recv(tls, 0, 5000) do
+      {:ok, _data} -> drain(tls)
+      error -> error
+    end
+  end
+
   describe "connection end" do
     test "the owner's exit closes the connection", ctx do
       client = connect(ctx.port)

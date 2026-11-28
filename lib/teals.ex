@@ -5,8 +5,9 @@ defmodule Teals do
 
   The library is being built from the OpenSpec change
   `add-half-close-tls-server`. So far it provides `config/1`, `handshake/3`
-  on an accepted TCP socket, and passive `recv/3`; sending, closing, active
-  mode, the Ranch transport and the Cowboy stream handler follow.
+  on an accepted TCP socket, passive `recv/3`, and `send/2` from any process;
+  closing, active mode, the Ranch transport and the Cowboy stream handler
+  follow.
 
   ## Connections
 
@@ -18,6 +19,9 @@ defmodule Teals do
   TCP is read only during the handshake and while a `recv/3` waits, so a
   peer that sends faster than the owner reads is held back by TCP.
   """
+
+  # Teals.send/2 sends on a socket.
+  import Kernel, except: [send: 2]
 
   alias Teals.{Config, Connection, Native, Socket}
 
@@ -186,6 +190,43 @@ defmodule Teals do
              (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
     Connection.recv(pid, length, timeout)
   end
+
+  @doc """
+  Sends data on the socket. Any process may call it.
+
+  It returns once all of `data` is encrypted and queued for the wire, which
+  happens only while less than 512 KiB of ciphertext is waiting to be sent,
+  so a peer that stops reading holds `send/2` back instead of filling memory.
+  Concurrent sends are served in the order they arrive, and one send's bytes
+  never mix with another's. Receiving goes on while a send waits.
+
+  Errors:
+
+    * `:timeout` - the send could not progress within `send_timeout` (see
+      `setopts/2`). Part of `data` may have been sent. With
+      `send_timeout_close: true` the connection is then closed.
+    * `:closed` - the connection has ended, or writing failed earlier.
+    * a reason from the socket, if writing failed while the send waited.
+  """
+  @spec send(Socket.t(), iodata()) :: :ok | {:error, term()}
+  def send(%Socket{pid: pid}, data) when is_binary(data) or is_list(data) do
+    Connection.send_data(pid, IO.iodata_to_binary(data))
+  end
+
+  @doc """
+  Sets socket options. Any process may call it.
+
+    * `send_timeout` - milliseconds a `send/2` may go without progress before
+      it returns `{:error, :timeout}`, or `:infinity` (the default). Applies
+      to sends that start afterwards.
+    * `send_timeout_close` - whether such a timeout closes the connection.
+      Default `false`.
+
+  Any other option, or an invalid value, returns `{:error, :einval}` and sets
+  nothing.
+  """
+  @spec setopts(Socket.t(), keyword()) :: :ok | {:error, :einval | :closed}
+  def setopts(%Socket{pid: pid}, opts) when is_list(opts), do: Connection.setopts(pid, opts)
 
   @doc """
   The client's certificate in DER, or `{:error, :no_peercert}` if it sent none.
