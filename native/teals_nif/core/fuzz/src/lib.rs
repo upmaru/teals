@@ -1,6 +1,8 @@
 //! Shared pieces of the fuzz targets: a server session with a test identity,
 //! an in-memory rustls client, and the checks every `feed` result must pass.
 
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
 
 use teals_core::config::{Verify, build};
@@ -129,6 +131,9 @@ impl Driver {
                 fed.ciphertext
             }
             Err(failed) => {
+                // Only feed fails a session, and only before the peer's
+                // close_notify: input after it is ignored, never refused.
+                assert!(!self.read_closed, "input after close_notify refused");
                 if self.failed {
                     assert_eq!(failed.reason, Reason::Closed);
                 }
