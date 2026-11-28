@@ -1,0 +1,347 @@
+defmodule Teals.Connection do
+  @moduledoc false
+  # One TLS connection. This process owns the TCP socket and makes every NIF
+  # call, which fixes the order of the ciphertext; a linked writer process
+  # (Teals.Writer) does the blocking sends, so this process never blocks on
+  # the socket.
+  #
+  # TCP is read only during the handshake and while a passive recv waits, one
+  # `active: :once` read at a time, and fed to the NIF in chunks of at most
+  # 64 KiB. Plaintext that arrives beyond what a recv asked for stays in the
+  # buffer for the next one.
+
+  use GenServer
+
+  alias Teals.{Native, Socket, Writer}
+
+  @max_input 64 * 1024
+
+  defstruct [
+    :owner,
+    :config,
+    :tcp,
+    :conn,
+    :writer,
+    :socket,
+    :peercert,
+    :alpn,
+    # :new, then :handshaking, then :open
+    phase: :new,
+    # {from, timer} while the handshake runs
+    handshake: nil,
+    # {from, length, timer} while a recv waits
+    recv: nil,
+    # Plaintext received and not yet returned.
+    buffer: <<>>,
+    # :open, :read_closed (the peer's close_notify), :truncated (TCP ended
+    # without close_notify) or {:error, reason}
+    read: :open,
+    # Whether an `active: :once` read is pending on the TCP socket.
+    armed: false,
+    # Ciphertext handed to the writer and not yet sent.
+    queued: 0
+  ]
+
+  ## API, called through Teals
+
+  @spec start(pid(), Teals.Config.t()) :: GenServer.on_start()
+  def start(owner, config), do: GenServer.start(__MODULE__, {owner, config})
+
+  def handshake(pid, tcp, timeout), do: call(pid, {:handshake, tcp, timeout})
+  def recv(pid, length, timeout), do: call(pid, {:recv, length, timeout})
+  def peercert(pid), do: call(pid, :peercert)
+  def negotiated_protocol(pid), do: call(pid, :negotiated_protocol)
+
+  # A connection that has ended is reported as closed.
+  defp call(pid, request) do
+    GenServer.call(pid, request, :infinity)
+  catch
+    :exit, _ -> {:error, :closed}
+  end
+
+  ## Callbacks
+
+  @impl true
+  def init({owner, config}) do
+    # The writer is linked; its exit arrives as a message.
+    Process.flag(:trap_exit, true)
+    Process.monitor(owner)
+    {:ok, %__MODULE__{owner: owner, config: config}}
+  end
+
+  @impl true
+  def handle_call({:handshake, tcp, timeout}, from, %{phase: :new} = state) do
+    opts = [:binary, packet: :raw, active: :once, exit_on_close: false]
+
+    with :ok <- :inet.setopts(tcp, opts),
+         {:ok, conn} <- Native.connection_new(state.config.handle) do
+      state = %{
+        state
+        | tcp: tcp,
+          conn: conn,
+          writer: Writer.start_link(tcp),
+          socket: %Socket{pid: self(), tcp: tcp},
+          phase: :handshaking,
+          armed: true,
+          handshake: {from, timer(timeout, :handshake_timeout)}
+      }
+
+      {:noreply, state}
+    else
+      {:error, reason} ->
+        :gen_tcp.close(tcp)
+        {:stop, :normal, {:error, reason}, state}
+    end
+  end
+
+  def handle_call({:recv, _length, _timeout}, {pid, _}, %{owner: owner} = state)
+      when pid != owner do
+    {:reply, {:error, :not_owner}, state}
+  end
+
+  def handle_call({:recv, _length, _timeout}, _from, %{recv: {_, _, _}} = state) do
+    {:reply, {:error, :ealready}, state}
+  end
+
+  def handle_call({:recv, length, timeout}, from, state) do
+    case take(state, length) do
+      {:reply, reply, state} ->
+        {:reply, reply, state}
+
+      :wait when timeout == 0 ->
+        {:reply, {:error, :timeout}, state}
+
+      :wait ->
+        ref = make_ref()
+        state = %{state | recv: {from, length, {ref, timer(timeout, {:recv_timeout, ref})}}}
+        {:noreply, arm(state)}
+    end
+  end
+
+  def handle_call(:peercert, _from, %{peercert: nil} = state),
+    do: {:reply, {:error, :no_peercert}, state}
+
+  def handle_call(:peercert, _from, state), do: {:reply, {:ok, state.peercert}, state}
+
+  def handle_call(:negotiated_protocol, _from, %{alpn: nil} = state),
+    do: {:reply, {:error, :protocol_not_negotiated}, state}
+
+  def handle_call(:negotiated_protocol, _from, state), do: {:reply, {:ok, state.alpn}, state}
+
+  @impl true
+  def handle_info({:tcp, tcp, data}, %{tcp: tcp} = state) do
+    case feed(%{state | armed: false}, data) do
+      {:ok, state} -> {:noreply, progress(state)}
+      {:error, reason, state} -> fail(state, reason)
+    end
+  end
+
+  def handle_info({:tcp_closed, tcp}, %{tcp: tcp, phase: :handshaking} = state),
+    do: fail(state, :closed)
+
+  # After the peer's close_notify a FIN is orderly and leaves writing open;
+  # before it, the stream was cut.
+  def handle_info({:tcp_closed, tcp}, %{tcp: tcp} = state) do
+    read = if state.read == :open, do: :truncated, else: state.read
+    {:noreply, serve(%{state | read: read, armed: false})}
+  end
+
+  def handle_info({:tcp_error, tcp, reason}, %{tcp: tcp, phase: :handshaking} = state),
+    do: fail(state, reason)
+
+  def handle_info({:tcp_error, tcp, reason}, %{tcp: tcp} = state) do
+    read = if state.read == :open, do: {:error, reason}, else: state.read
+    {:noreply, serve(%{state | read: read, armed: false})}
+  end
+
+  def handle_info(:handshake_timeout, %{phase: :handshaking} = state), do: fail(state, :timeout)
+
+  def handle_info({:recv_timeout, ref}, %{recv: {from, _, {ref, _}}} = state) do
+    GenServer.reply(from, {:error, :timeout})
+    {:noreply, %{state | recv: nil}}
+  end
+
+  def handle_info({:written, writer, bytes}, %{writer: writer} = state),
+    do: {:noreply, %{state | queued: state.queued - bytes}}
+
+  def handle_info({:write_error, writer, reason}, %{writer: writer, phase: :handshaking} = state),
+    do: fail(state, reason)
+
+  def handle_info({:EXIT, writer, reason}, %{writer: writer} = state) when reason != :normal,
+    do: fail(state, {:writer, reason})
+
+  # The owner is gone: close at once. (Flushing what it sent comes with the
+  # rest of closing.)
+  def handle_info({:DOWN, _ref, :process, owner, _reason}, %{owner: owner} = state) do
+    {:stop, :normal, close(state)}
+  end
+
+  # Stale timers, a finished writer, a failed write after the handshake.
+  def handle_info(_message, state), do: {:noreply, state}
+
+  ## Reading
+
+  defp feed(state, data) when byte_size(data) > @max_input do
+    <<chunk::binary-size(@max_input), rest::binary>> = data
+
+    with {:ok, state} <- feed_chunk(state, chunk) do
+      feed(state, rest)
+    end
+  end
+
+  defp feed(state, data), do: feed_chunk(state, data)
+
+  defp feed_chunk(state, chunk) do
+    result =
+      if state.phase == :handshaking,
+        do: Native.feed_handshake(state.conn, chunk),
+        else: Native.feed(state.conn, chunk)
+
+    case result do
+      {:ok, plaintext, ciphertext, tls_state} ->
+        state = write(state, ciphertext)
+
+        read =
+          if tls_state == :read_closed and state.read == :open, do: :read_closed, else: state.read
+
+        phase = if tls_state == :handshaking, do: :handshaking, else: :open
+        {:ok, %{state | buffer: state.buffer <> plaintext, read: read, phase: phase}}
+
+      {:error, reason, ciphertext} ->
+        {:error, reason, write(state, ciphertext)}
+    end
+  end
+
+  # After input: keep reading during the handshake, answer the handshake once
+  # it ends, then serve a waiting recv.
+  defp progress(%{phase: :handshaking} = state), do: arm(state)
+
+  defp progress(%{handshake: {from, timer}} = state) do
+    cancel(timer)
+
+    state = %{
+      state
+      | handshake: nil,
+        peercert: Native.peer_certificate(state.conn),
+        alpn: Native.alpn_protocol(state.conn)
+    }
+
+    GenServer.reply(from, {:ok, state.socket})
+    serve(state)
+  end
+
+  defp progress(state), do: serve(state)
+
+  defp serve(%{recv: nil} = state), do: state
+
+  defp serve(%{recv: {from, length, {_ref, timer}}} = state) do
+    case take(state, length) do
+      {:reply, reply, state} ->
+        cancel(timer)
+        GenServer.reply(from, reply)
+        %{state | recv: nil}
+
+      :wait ->
+        arm(state)
+    end
+  end
+
+  # What a recv of `length` bytes gets now, or :wait. Length 0 takes all that
+  # is buffered. Once reading has ended, a shorter remainder is returned
+  # before the reason.
+  defp take(%{buffer: buffer} = state, 0) when buffer != <<>>,
+    do: {:reply, {:ok, buffer}, %{state | buffer: <<>>}}
+
+  defp take(%{buffer: buffer} = state, length)
+       when length > 0 and byte_size(buffer) >= length do
+    <<data::binary-size(length), rest::binary>> = buffer
+    {:reply, {:ok, data}, %{state | buffer: rest}}
+  end
+
+  defp take(%{read: :open}, _length), do: :wait
+
+  defp take(%{buffer: <<>>} = state, _length), do: {:reply, {:error, read_error(state)}, state}
+
+  defp take(%{buffer: buffer} = state, _length),
+    do: {:reply, {:ok, buffer}, %{state | buffer: <<>>}}
+
+  defp read_error(%{read: {:error, reason}}), do: reason
+  defp read_error(%{read: read}), do: read
+
+  defp arm(%{armed: true} = state), do: state
+
+  defp arm(state) do
+    case :inet.setopts(state.tcp, active: :once) do
+      :ok -> %{state | armed: true}
+      {:error, reason} -> serve(%{state | read: {:error, reason}})
+    end
+  end
+
+  ## Writing and closing
+
+  defp write(state, <<>>), do: state
+
+  defp write(state, ciphertext) do
+    Writer.write(state.writer, ciphertext)
+    %{state | queued: state.queued + byte_size(ciphertext)}
+  end
+
+  # A failure ends the connection: whoever waits gets the reason, the writer
+  # has until close_timeout to send what is queued (such as the alert), and
+  # the socket closes.
+  defp fail(state, reason) do
+    case state.handshake do
+      {from, timer} ->
+        cancel(timer)
+        GenServer.reply(from, {:error, reason})
+
+      nil ->
+        :ok
+    end
+
+    case state.recv do
+      {from, _length, {_ref, timer}} ->
+        cancel(timer)
+        GenServer.reply(from, {:error, reason})
+
+      nil ->
+        :ok
+    end
+
+    deadline = now() + state.config.close_timeout
+    state = flush(%{state | handshake: nil, recv: nil}, deadline)
+    {:stop, :normal, close(state)}
+  end
+
+  defp flush(%{queued: queued} = state, _deadline) when queued <= 0, do: state
+
+  defp flush(%{writer: writer} = state, deadline) do
+    receive do
+      {:written, ^writer, bytes} -> flush(%{state | queued: state.queued - bytes}, deadline)
+      {:write_error, ^writer, _reason} -> state
+    after
+      max(deadline - now(), 0) -> state
+    end
+  end
+
+  defp close(state) do
+    if state.tcp, do: :gen_tcp.close(state.tcp)
+
+    if state.writer do
+      Process.unlink(state.writer)
+      Process.exit(state.writer, :kill)
+    end
+
+    %{state | tcp: nil, writer: nil}
+  end
+
+  ## Timers
+
+  defp timer(:infinity, _message), do: nil
+  defp timer(timeout, message), do: Process.send_after(self(), message, timeout)
+
+  defp cancel(nil), do: :ok
+  defp cancel(timer), do: Process.cancel_timer(timer)
+
+  defp now, do: System.monotonic_time(:millisecond)
+end

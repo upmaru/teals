@@ -1,0 +1,293 @@
+defmodule Teals.ConnectionTest do
+  # Teals.handshake/3 and passive recv against an OTP :ssl client and raw TCP
+  # clients.
+  use ExUnit.Case, async: true
+
+  # Clients log the alerts they receive.
+  @moduletag :capture_log
+
+  alias Teals.Socket
+
+  @fixtures Path.expand("../fixtures", __DIR__)
+
+  defp identity(name, file), do: Path.join([@fixtures, "identity", name, file])
+
+  setup_all do
+    {:ok, _} = Application.ensure_all_started(:ssl)
+    :ok
+  end
+
+  setup do
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
+    {:ok, port} = :inet.port(listen)
+    on_exit(fn -> :gen_tcp.close(listen) end)
+    %{listen: listen, port: port}
+  end
+
+  defp config(opts \\ []) do
+    base = [certfile: identity("ec-p256", "cert.pem"), keyfile: identity("ec-p256", "key.pem")]
+    {:ok, config} = Teals.config(base ++ opts)
+    config
+  end
+
+  defp client_cert do
+    [certfile: identity("rsa2048", "cert.pem"), keyfile: identity("rsa2048", "key.pem")]
+  end
+
+  # Connects from a task, which hands the socket to the test process.
+  defp connect(port, opts \\ []) do
+    owner = self()
+
+    Task.async(fn ->
+      opts = [:binary, active: false, verify: :verify_none, versions: [:"tlsv1.3"]] ++ opts
+
+      with {:ok, tls} <- :ssl.connect(~c"localhost", port, opts, 5000) do
+        :ok = :ssl.controlling_process(tls, owner)
+        {:ok, tls}
+      end
+    end)
+  end
+
+  # A handshaken server socket and its OTP client.
+  defp open(ctx, server_opts \\ [], client_opts \\ []) do
+    client = connect(ctx.port, client_opts)
+    {:ok, tcp} = :gen_tcp.accept(ctx.listen, 5000)
+    {:ok, socket} = Teals.handshake(tcp, config(server_opts), 5000)
+    {:ok, tls} = Task.await(client)
+    {socket, tls}
+  end
+
+  defp recv_all(socket, size, acc \\ []) do
+    if size == 0 do
+      IO.iodata_to_binary(acc)
+    else
+      {:ok, data} = Teals.recv(socket, 0, 5000)
+      recv_all(socket, size - byte_size(data), [acc | data])
+    end
+  end
+
+  # Waits until the TCP peer has closed, returning what it received.
+  defp read_to_close(tcp, acc \\ "") do
+    case :gen_tcp.recv(tcp, 0, 5000) do
+      {:ok, data} -> read_to_close(tcp, acc <> data)
+      {:error, :closed} -> acc
+    end
+  end
+
+  describe "handshake" do
+    test "completes with ALPN, the client certificate and addresses", ctx do
+      {socket, tls} =
+        open(
+          ctx,
+          [verify: :request, alpn: ["http/1.1"]],
+          [alpn_advertised_protocols: ["h2", "http/1.1"]] ++ client_cert()
+        )
+
+      assert %Socket{} = socket
+      assert Teals.negotiated_protocol(socket) == {:ok, "http/1.1"}
+      assert {:ok, "http/1.1"} = :ssl.negotiated_protocol(tls)
+
+      [{:Certificate, der, _}] = :public_key.pem_decode(File.read!(client_cert()[:certfile]))
+      assert Teals.peercert(socket) == {:ok, der}
+
+      assert Teals.peername(socket) == :ssl.sockname(tls)
+      assert Teals.sockname(socket) == :ssl.peername(tls)
+    end
+
+    test "without a client certificate or ALPN", ctx do
+      {socket, _tls} = open(ctx, verify: :request)
+      assert Teals.peercert(socket) == {:error, :no_peercert}
+      assert Teals.negotiated_protocol(socket) == {:error, :protocol_not_negotiated}
+    end
+
+    test "refuses a TLS 1.2 client and closes the socket", ctx do
+      client =
+        Task.async(fn ->
+          :ssl.connect(
+            ~c"localhost",
+            ctx.port,
+            [verify: :verify_none, versions: [:"tlsv1.2"]],
+            5000
+          )
+        end)
+
+      {:ok, tcp} = :gen_tcp.accept(ctx.listen, 5000)
+      assert {:error, {:tls, _}} = Teals.handshake(tcp, config(), 5000)
+      assert {:error, {:tls_alert, {:protocol_version, _}}} = Task.await(client)
+      assert {:error, _} = :inet.peername(tcp)
+    end
+
+    test "refuses a missing certificate when required", ctx do
+      server = config(verify: :required, cacertfile: Path.join([@fixtures, "ca", "cert.pem"]))
+      client = connect(ctx.port)
+      {:ok, tcp} = :gen_tcp.accept(ctx.listen, 5000)
+      assert {:error, {:tls, _}} = Teals.handshake(tcp, server, 5000)
+
+      # TLS 1.3 clients finish first and see the alert on their next read.
+      case Task.await(client) do
+        {:ok, tls} ->
+          assert {:error, {:tls_alert, {:certificate_required, _}}} = :ssl.recv(tls, 0, 5000)
+
+        {:error, reason} ->
+          assert {:tls_alert, {:certificate_required, _}} = reason
+      end
+    end
+
+    test "sends an alert to a client that does not speak TLS", ctx do
+      {:ok, raw} = :gen_tcp.connect({127, 0, 0, 1}, ctx.port, [:binary, active: false])
+      {:ok, tcp} = :gen_tcp.accept(ctx.listen, 5000)
+      :ok = :gen_tcp.send(raw, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+
+      assert {:error, {:tls, _}} = Teals.handshake(tcp, config(), 5000)
+      # An alert record, then the close.
+      assert <<0x15, 3, _, _::binary>> = read_to_close(raw)
+    end
+
+    test "times out on a silent client and closes the socket", ctx do
+      {:ok, raw} = :gen_tcp.connect({127, 0, 0, 1}, ctx.port, [:binary, active: false])
+      {:ok, tcp} = :gen_tcp.accept(ctx.listen, 5000)
+
+      started = System.monotonic_time(:millisecond)
+      assert Teals.handshake(tcp, config(), 200) == {:error, :timeout}
+      assert (System.monotonic_time(:millisecond) - started) in 200..1000
+      assert read_to_close(raw) == ""
+    end
+
+    test "needs the caller to own the TCP socket", ctx do
+      {:ok, _raw} = :gen_tcp.connect({127, 0, 0, 1}, ctx.port, [:binary, active: false])
+      {:ok, tcp} = :gen_tcp.accept(ctx.listen, 5000)
+      config = config()
+
+      assert Task.async(fn -> Teals.handshake(tcp, config, 1000) end) |> Task.await() ==
+               {:error, :not_owner}
+
+      assert {:ok, _} = :inet.peername(tcp)
+    end
+  end
+
+  describe "passive recv" do
+    test "returns what is available with length 0, exact lengths otherwise", ctx do
+      {socket, tls} = open(ctx)
+      :ok = :ssl.send(tls, "hello")
+      assert Teals.recv(socket, 0, 5000) == {:ok, "hello"}
+
+      :ok = :ssl.send(tls, "hello ")
+      :ok = :ssl.send(tls, "world")
+      assert Teals.recv(socket, 11, 5000) == {:ok, "hello world"}
+
+      :ok = :ssl.send(tls, "abcdef")
+      assert Teals.recv(socket, 2, 5000) == {:ok, "ab"}
+      assert Teals.recv(socket, 0, 5000) == {:ok, "cdef"}
+    end
+
+    test "delivers a large transfer in order", ctx do
+      {socket, tls} = open(ctx)
+      payload = :crypto.strong_rand_bytes(4 * 1024 * 1024)
+      sender = Task.async(fn -> :ssl.send(tls, payload) end)
+      assert recv_all(socket, byte_size(payload)) == payload
+      assert Task.await(sender) == :ok
+    end
+
+    test "reads TCP only while a recv waits", ctx do
+      {socket, tls} = open(ctx)
+      {:ok, [recv_oct: handshake]} = :inet.getstat(socket.tcp, [:recv_oct])
+      payload = :crypto.strong_rand_bytes(8 * 1024 * 1024)
+      sender = Task.async(fn -> :ssl.send(tls, payload) end)
+
+      # With no recv waiting the connection leaves the data in the kernel and
+      # reads nothing past the handshake. (OTP's client returns from send
+      # before its data leaves it, so the sender itself does not show this.)
+      Process.sleep(300)
+      assert {:ok, [recv_oct: ^handshake]} = :inet.getstat(socket.tcp, [:recv_oct])
+
+      assert recv_all(socket, byte_size(payload)) == payload
+      {:ok, [recv_oct: total]} = :inet.getstat(socket.tcp, [:recv_oct])
+      assert total > byte_size(payload)
+      assert Task.await(sender) == :ok
+    end
+
+    test "times out without losing later data", ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.recv(socket, 0, 0) == {:error, :timeout}
+      assert Teals.recv(socket, 0, 100) == {:error, :timeout}
+      :ok = :ssl.send(tls, "late")
+      assert Teals.recv(socket, 0, 5000) == {:ok, "late"}
+    end
+
+    test "is for the owner only", ctx do
+      {socket, tls} = open(ctx)
+      :ok = :ssl.send(tls, "mine")
+
+      assert Task.async(fn -> Teals.recv(socket, 0, 1000) end) |> Task.await() ==
+               {:error, :not_owner}
+
+      assert Teals.recv(socket, 0, 5000) == {:ok, "mine"}
+    end
+
+    test "reports read EOF after the data, every time", ctx do
+      {socket, tls} = open(ctx)
+      :ok = :ssl.send(tls, "bye")
+      # OTP's close sends close_notify, then waits for ours, which a server
+      # keeping its write side open does not send.
+      {:ok, _} = Task.start(fn -> :ssl.close(tls) end)
+
+      # A longer recv returns the rest before the reason.
+      assert Teals.recv(socket, 10, 5000) == {:ok, "bye"}
+      assert Teals.recv(socket, 0, 5000) == {:error, :read_closed}
+      assert Teals.recv(socket, 0, 5000) == {:error, :read_closed}
+    end
+
+    test "reports truncation when TCP ends without close_notify", ctx do
+      {socket, tls} = open(ctx)
+      :ok = :ssl.send(tls, "cut")
+      # OTP's client sends a TCP FIN here, without close_notify.
+      :ok = :ssl.shutdown(tls, :write)
+
+      assert Teals.recv(socket, 0, 5000) == {:ok, "cut"}
+      assert Teals.recv(socket, 0, 5000) == {:error, :truncated}
+    end
+  end
+
+  describe "connection end" do
+    test "the owner's exit closes the connection", ctx do
+      client = connect(ctx.port)
+      {:ok, tcp} = :gen_tcp.accept(ctx.listen, 5000)
+      config = config()
+      test = self()
+
+      owner =
+        spawn(fn ->
+          receive do: (:go -> :ok)
+          {:ok, socket} = Teals.handshake(tcp, config, 5000)
+          send(test, {:socket, socket})
+          receive do: (:exit -> :ok)
+        end)
+
+      :ok = :gen_tcp.controlling_process(tcp, owner)
+      send(owner, :go)
+      assert_receive {:socket, socket}, 5000
+      {:ok, tls} = Task.await(client)
+      ref = Process.monitor(socket.pid)
+      send(owner, :exit)
+
+      assert_receive {:DOWN, ^ref, :process, _, :normal}, 5000
+      assert {:error, :closed} = :ssl.recv(tls, 0, 5000)
+      assert Teals.recv(socket, 0, 100) == {:error, :closed}
+      assert Teals.peercert(socket) == {:error, :closed}
+    end
+
+    test "a TLS failure after the handshake ends the connection", ctx do
+      {socket, tls} = open(ctx)
+      ref = Process.monitor(socket.pid)
+      # A record no key decrypts, on the client's TCP socket.
+      {:sslsocket, {:gen_tcp, raw, _, _}, _} = tls
+      :ok = :gen_tcp.send(raw, <<0x17, 3, 3, 0, 32>> <> :binary.copy(<<0xAB>>, 32))
+
+      assert {:error, {:tls, _}} = Teals.recv(socket, 0, 5000)
+      assert_receive {:DOWN, ^ref, :process, _, :normal}, 5000
+      assert Teals.recv(socket, 0, 100) == {:error, :closed}
+    end
+  end
+end

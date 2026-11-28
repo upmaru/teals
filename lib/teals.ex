@@ -4,11 +4,22 @@ defmodule Teals do
   and Cowboy, backed by rustls in a NIF.
 
   The library is being built from the OpenSpec change
-  `add-half-close-tls-server`. So far it provides `config/1`; sockets, the
-  Ranch transport and the Cowboy stream handler follow.
+  `add-half-close-tls-server`. So far it provides `config/1`, `handshake/3`
+  on an accepted TCP socket, and passive `recv/3`; sending, closing, active
+  mode, the Ranch transport and the Cowboy stream handler follow.
+
+  ## Connections
+
+  `handshake/3` hands the accepted socket to a connection process, which
+  owns it and holds the TLS session, with a writer process beside it for the
+  blocking sends. The caller becomes the socket's owner (controlling process).
+  When the owner exits, the connection closes.
+
+  TCP is read only during the handshake and while a `recv/3` waits, so a
+  peer that sends faster than the owner reads is held back by TCP.
   """
 
-  alias Teals.{Config, Native}
+  alias Teals.{Config, Connection, Native, Socket}
 
   @verify_modes [:none, :request, :optional, :required]
   @options [
@@ -118,6 +129,86 @@ defmodule Teals do
       end
     end
   end
+
+  @doc """
+  Performs a TLS 1.3 server handshake on an accepted, passive `:gen_tcp`
+  socket, within `timeout` milliseconds.
+
+  The caller must be the socket's controlling process. It becomes the owner of
+  the returned `Teals.Socket`, which starts passive. On failure the socket is
+  closed, after a TLS alert where one applies.
+
+  Returns `{:ok, socket}` or `{:error, reason}`, where `reason` is `:timeout`,
+  `:closed` (the peer ended the connection), `{:tls, message}` (the handshake
+  failed, for example a client offering only TLS 1.2 or a certificate the
+  verification mode refuses), `:not_owner` or an `:inet` error.
+  """
+  @spec handshake(:gen_tcp.socket(), Config.t(), timeout()) ::
+          {:ok, Socket.t()} | {:error, term()}
+  def handshake(tcp, %Config{} = config, timeout \\ :infinity)
+      when timeout == :infinity or (is_integer(timeout) and timeout >= 0) do
+    {:ok, pid} = Connection.start(self(), config)
+
+    case :gen_tcp.controlling_process(tcp, pid) do
+      :ok ->
+        Connection.handshake(pid, tcp, timeout)
+
+      {:error, reason} ->
+        GenServer.stop(pid)
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  Receives plaintext on a passive socket, as `:gen_tcp.recv/3` does. Only the
+  owner may call it.
+
+  With `length` 0 it returns all the data available, waiting for some if there
+  is none. Otherwise it returns exactly `length` bytes, except that once
+  reading has ended the remaining bytes come back even if fewer, before the
+  reason.
+
+  Errors:
+
+    * `:read_closed` - the peer sent `close_notify` and all earlier data has
+      been received; the socket can still send.
+    * `:truncated` - TCP ended without `close_notify`, so the data may be
+      incomplete.
+    * `:timeout` - nothing arrived in time; the connection stays usable.
+    * `:closed` - the connection has ended.
+    * `:not_owner` - the caller is not the owner.
+    * `{:tls, message}` - the peer sent something TLS refuses; the connection
+      ends.
+  """
+  @spec recv(Socket.t(), non_neg_integer(), timeout()) :: {:ok, binary()} | {:error, term()}
+  def recv(%Socket{pid: pid}, length, timeout \\ :infinity)
+      when is_integer(length) and length >= 0 and
+             (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
+    Connection.recv(pid, length, timeout)
+  end
+
+  @doc """
+  The client's certificate in DER, or `{:error, :no_peercert}` if it sent none.
+  """
+  @spec peercert(Socket.t()) :: {:ok, binary()} | {:error, :no_peercert | :closed}
+  def peercert(%Socket{pid: pid}), do: Connection.peercert(pid)
+
+  @doc """
+  The protocol chosen by ALPN, or `{:error, :protocol_not_negotiated}`.
+  """
+  @spec negotiated_protocol(Socket.t()) ::
+          {:ok, binary()} | {:error, :protocol_not_negotiated | :closed}
+  def negotiated_protocol(%Socket{pid: pid}), do: Connection.negotiated_protocol(pid)
+
+  @doc "The peer's address and port. Any process may call it."
+  @spec peername(Socket.t()) ::
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, term()}
+  def peername(%Socket{tcp: tcp}), do: :inet.peername(tcp)
+
+  @doc "The local address and port. Any process may call it."
+  @spec sockname(Socket.t()) ::
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, term()}
+  def sockname(%Socket{tcp: tcp}), do: :inet.sockname(tcp)
 
   defp known(opts) do
     case Enum.find(opts, &(not match?({key, _} when key in @options, &1))) do
