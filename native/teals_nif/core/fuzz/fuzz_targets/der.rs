@@ -1,6 +1,7 @@
 //! The public-key reader on arbitrary bytes: malformed input yields `None`,
 //! never a panic, and what it finds lies inside the input.
 #![no_main]
+#![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
 use teals_core::der::{key_kind, spki, tlv};

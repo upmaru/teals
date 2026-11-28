@@ -1,6 +1,7 @@
 //! Raw bytes as a client's first flights, split across calls: every call
 //! returns, and a failed session stays failed and silent.
 #![no_main]
+#![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
 use teals_core_fuzz::{Driver, server};

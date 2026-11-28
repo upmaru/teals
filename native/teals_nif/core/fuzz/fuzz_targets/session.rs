@@ -5,6 +5,7 @@
 //! (`Driver`), the plaintext the server delivers must always be a prefix of
 //! what the client wrote: nothing forged, replayed or reordered gets through.
 #![no_main]
+#![forbid(unsafe_code)]
 
 use std::io::{Read, Write};
 
