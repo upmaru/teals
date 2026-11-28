@@ -70,7 +70,7 @@ certificate SHALL be available as DER.
 #### Scenario: Supported client keys in request mode
 
 - **WHEN** a client's certificate has an ECDSA P-256 or P-384, Ed25519, or RSA
-  key of at least 2048 bits
+  key of 2048 to 8192 bits
 - **THEN** the handshake succeeds and `peercert/1` returns it
 
 #### Scenario: Client key the provider cannot verify

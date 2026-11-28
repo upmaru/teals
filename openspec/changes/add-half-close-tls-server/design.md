@@ -127,6 +127,12 @@ The NIF holds a `ServerConnection` and does no I/O: `feed`, `encrypt`,
 `close_write` and queries. Elixir keeps socket ownership, timeouts and
 backpressure.
 
+The engine is a plain Rust library crate, `teals_core`, with no Rustler; the
+`teals_nif` crate only converts terms and holds resources. A test or fuzz
+binary built from a Rustler crate needs the BEAM's `enif_*` symbols, which
+Linux linkers refuse to leave unresolved, so the engine's tests and fuzz
+targets build against `teals_core`.
+
 Alternatives: OTP `:ssl` cannot do this today. `ex_ssl` (a TLS stack in Elixir
 and OTP) is young, describes itself as not security certified, and its server
 did not support half-close in 1.0.0. Writing a TLS state machine here is
@@ -253,7 +259,8 @@ Key types, as measured beside the OTP gateway configuration in task 1.3:
 | Key | Server identity | Client certificate in `:request` |
 | --- | --- | --- |
 | ECDSA P-256, P-384 (SEC1 or PKCS#8) | yes | yes |
-| RSA 2048 to 8192 bits, `rsaEncryption` (PKCS#1 or PKCS#8) | yes | yes |
+| RSA 2048 to 4096 bits, `rsaEncryption` (PKCS#1 or PKCS#8) | yes | yes |
+| RSA over 4096 up to 8192 bits | no: `ring` signs with at most 4096 bits (task 3.1) | yes |
 | Ed25519 | yes (the OTP gateway's loader refuses it) | yes |
 | ECDSA P-521 | no: `Teals.config/1` fails; OTP accepts | sent as no certificate |
 | Ed448, RSA-PSS (`rsassaPss` keys) | no (the OTP gateway's loader refuses them) | sent as no certificate |
@@ -450,9 +457,10 @@ For an existing OTP `:ssl` gateway, ending with Docker on that gateway:
 1. **Before switching.** Task 1.3 ran every kind of identity and client
    certificate the gateway produces or accepts; the differences are in the
    key-type table of decision 7. The host must:
-   - refuse to select `:teals` while its identity has a P-521 or sub-2048-bit
-     RSA key, with an error that names the key, since `Teals.config/1` would
-     fail and stop the listener; the default identity is P-384 and works;
+   - refuse to select `:teals` while its identity has a P-521 key or an RSA
+     key outside 2048 to 4096 bits, with an error that names the key, since
+     `Teals.config/1` would fail and stop the listener; the default identity
+     is P-384 and works;
    - tell operators that clients whose only certificate has a P-521, Ed448,
      RSA-PSS or sub-2048-bit RSA key lose access after the switch (the `incus`
      CLI's own certificate is P-384, Docker's documented one RSA-4096);
@@ -482,8 +490,9 @@ one gateway.
 
 ## Risks / Trade-offs
 
-- **rustls with `ring` refuses some keys OTP accepts**: P-521 and sub-2048-bit
-  RSA identities, and P-521, Ed448, RSA-PSS and sub-2048-bit RSA client keys
+- **rustls with `ring` refuses some keys OTP accepts**: P-521 identities and
+  RSA identities outside 2048 to 4096 bits, and P-521, Ed448, RSA-PSS and
+  sub-2048-bit RSA client keys
   (task 1.3) → the host refuses such an identity before switching and warns
   about such clients (migration step 1). The `:request` check reads only the
   public key, so certificate shape (version, extensions, validity) does not

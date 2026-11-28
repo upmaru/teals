@@ -1,19 +1,28 @@
 name: CI
+# One run per commit: every pull request (including stacked PRs whose base is
+# another feature branch), and pushes to the long-lived branches after merge.
+# Feature branch pushes never trigger on their own; they get CI through their PR.
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [develop, main]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  check:
+  library:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
+    # Jobs take under 3 min with a warm Cargo cache; a cold one builds rustls,
+    # ring and Rustler from source.
     timeout-minutes: 30
+    env:
+      # Hostile web settings: the library must ignore them.
+      PHX_SERVER: 'true'
+      PORT: 'not-a-port'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
