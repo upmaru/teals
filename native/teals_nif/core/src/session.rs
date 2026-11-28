@@ -155,9 +155,9 @@ impl Session {
     pub fn close_write(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         if !self.write_closed && !self.failed {
-            self.write_closed = true;
             self.tls.send_close_notify();
             self.drain(&mut out);
+            self.write_closed = true;
         }
         out
     }
@@ -178,11 +178,22 @@ impl Session {
         self.tls.alpn_protocol()
     }
 
+    /// Moves what rustls queued into `out`. Nothing may follow our
+    /// `close_notify`, so after it the queue is emptied and discarded: a
+    /// handshake message or alert produced by later input never reaches the
+    /// peer.
     fn drain(&mut self, out: &mut Vec<u8>) {
+        let mut discarded = Vec::new();
+        let out = if self.write_closed {
+            &mut discarded
+        } else {
+            out
+        };
         while self.tls.wants_write() {
-            // Writing to a Vec cannot fail.
-            if self.tls.write_tls(out).is_err() {
-                break;
+            // Writing to a Vec cannot fail or take nothing; stop if it does.
+            match self.tls.write_tls(out) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
             }
         }
     }
@@ -318,10 +329,23 @@ mod tests {
     fn handshake(client: &mut ClientConnection, server: &mut Session) {
         while client.is_handshaking() || server.is_handshaking() {
             let fed = server.feed(&outgoing(client)).unwrap();
+            assert_drained(server);
             assert!(fed.plaintext.is_empty());
             incoming(client, &fed.ciphertext);
         }
         assert_eq!(server.state(), ReadState::Open);
+    }
+
+    /// Asserts that a call left no ciphertext or plaintext inside rustls for a
+    /// later call to release.
+    fn assert_drained(server: &mut Session) {
+        assert!(!server.tls.wants_write(), "ciphertext left in rustls");
+        let mut byte = [0u8; 1];
+        match server.tls.reader().read(&mut byte) {
+            Ok(0) => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            other => panic!("plaintext left in rustls: {other:?}"),
+        }
     }
 
     #[test]
@@ -463,6 +487,129 @@ mod tests {
         assert_eq!(
             server.feed(&input).unwrap().plaintext,
             &data[..MAX_INPUT / 2]
+        );
+    }
+
+    // Regression: once the peer's close_notify is processed, rustls reads no
+    // more input. Each later call must return at once with nothing, never loop
+    // on input rustls will not take, whatever the input and however the
+    // close_notify was split.
+    #[test]
+    fn input_after_peer_close_notify_is_discarded_without_spinning() {
+        let mut server = server(Verify::None, None, &[]);
+        let mut client = client(false, &[]);
+        handshake(&mut client, &mut server);
+
+        client.writer().write_all(b"before").unwrap();
+        let before = outgoing(&mut client);
+        client.send_close_notify();
+        let notify = outgoing(&mut client);
+        // A well-framed application data record that does not decrypt.
+        let after = [&[0x17, 0x03, 0x03, 0x00, 0x20][..], &[0xab; 0x20]].concat();
+
+        let mut plain = server.feed(&before).unwrap().plaintext;
+        for byte in &notify {
+            let fed = server.feed(&[*byte]).unwrap();
+            assert!(fed.ciphertext.is_empty(), "no close_notify in reply");
+            plain.extend(fed.plaintext);
+            assert_drained(&mut server);
+        }
+        assert_eq!(plain, b"before");
+        assert_eq!(server.state(), ReadState::ReadClosed);
+
+        let garbage = vec![0x17u8; MAX_INPUT];
+        for input in [&after[..], &garbage[..]].iter().cycle().take(1000) {
+            assert_eq!(server.feed(input).unwrap(), Fed::default());
+            assert_drained(&mut server);
+        }
+        assert_eq!(server.state(), ReadState::ReadClosed);
+        assert!(server.encrypt(b"reply").is_ok());
+    }
+
+    // Regression: after our close_notify nothing more may reach the peer, even
+    // when its input makes rustls queue a message (a KeyUpdate reply, an alert,
+    // the end of a handshake).
+    #[test]
+    fn nothing_is_written_after_our_close_notify() {
+        let mut server = server(Verify::None, None, &[]);
+        let mut client = client(false, &[]);
+        handshake(&mut client, &mut server);
+        let notify = server.close_write();
+        assert_eq!(incoming(&mut client, &notify), (Vec::new(), true));
+
+        // The peer keeps writing and asks for a key update.
+        client.writer().write_all(b"one").unwrap();
+        client.refresh_traffic_keys().unwrap();
+        client.writer().write_all(b"two").unwrap();
+        let fed = server.feed(&outgoing(&mut client)).unwrap();
+        assert_eq!(fed.plaintext, b"onetwo");
+        assert!(fed.ciphertext.is_empty(), "no KeyUpdate after close_notify");
+        assert_drained(&mut server);
+
+        client.send_close_notify();
+        assert_eq!(server.feed(&outgoing(&mut client)).unwrap(), Fed::default());
+        assert_eq!(server.state(), ReadState::ReadClosed);
+        assert_eq!(server.encrypt(b"x"), Err(EncryptError::WriteClosed));
+        assert!(server.close_write().is_empty());
+        assert_drained(&mut server);
+    }
+
+    #[test]
+    fn a_failure_after_our_close_notify_sends_no_alert() {
+        let mut server = server(Verify::None, None, &[]);
+        let mut client = client(false, &[]);
+        handshake(&mut client, &mut server);
+        assert!(!server.close_write().is_empty());
+
+        client.writer().write_all(b"payload").unwrap();
+        let mut record = outgoing(&mut client);
+        let last = record.len() - 1;
+        record[last] ^= 0x01;
+        let failed = server.feed(&record).unwrap_err();
+        assert!(matches!(failed.reason, Reason::Tls(_)), "{failed:?}");
+        assert!(failed.ciphertext.is_empty(), "no alert after close_notify");
+        assert_drained(&mut server);
+    }
+
+    #[test]
+    fn close_write_during_the_handshake_is_the_last_write() {
+        let mut server = server(Verify::None, None, &[]);
+        let mut client = client(false, &[]);
+        let fed = server.feed(&outgoing(&mut client)).unwrap();
+        incoming(&mut client, &fed.ciphertext);
+        assert!(!server.close_write().is_empty());
+
+        // The client's Finished would complete the handshake and could make
+        // rustls send session tickets.
+        let ciphertext = match server.feed(&outgoing(&mut client)) {
+            Ok(fed) => fed.ciphertext,
+            Err(failed) => failed.ciphertext,
+        };
+        assert!(ciphertext.is_empty(), "nothing after close_notify");
+        assert_drained(&mut server);
+    }
+
+    // A KeyUpdate request while our write side is open: rustls holds the
+    // reply until our next record, which carries it, and the client follows.
+    #[test]
+    fn key_update_reply_goes_out_with_the_next_record() {
+        let mut server = server(Verify::None, None, &[]);
+        let mut client = client(false, &[]);
+        handshake(&mut client, &mut server);
+
+        client.refresh_traffic_keys().unwrap();
+        client.writer().write_all(b"rekeyed").unwrap();
+        let fed = server.feed(&outgoing(&mut client)).unwrap();
+        assert_eq!(fed.plaintext, b"rekeyed");
+        assert_drained(&mut server);
+
+        let reply = server.encrypt(b"reply").unwrap();
+        assert_drained(&mut server);
+        assert_eq!(incoming(&mut client, &reply), (b"reply".to_vec(), false));
+        client.writer().write_all(b"again").unwrap();
+        assert_eq!(
+            server.feed(&outgoing(&mut client)).unwrap().plaintext,
+            b"again"
         );
     }
 

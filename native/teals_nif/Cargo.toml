@@ -25,6 +25,13 @@ members = ["core"]
 [profile.dev]
 panic = "unwind"
 
+# rustls 0.23.46 asserts in debug builds that it never sends two fatal alerts,
+# but a bad record from the peer after our close_notify reaches that path; a
+# release build queues the alert, which the session discards. Debug builds,
+# `cargo test` among them, run rustls as releases do.
+[profile.dev.package.rustls]
+debug-assertions = false
+
 [profile.release]
 panic = "unwind"
 # Rust 1.86 stripped cdylibs that macOS 27 dyld refused ("mis-aligned LINKEDIT

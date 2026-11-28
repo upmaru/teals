@@ -131,6 +131,13 @@ defmodule Teals.NativeConnectionTest do
     send(closer, :close)
     assert read_until(sock, conn, :read_closed) == "last words"
     assert {:ok, _} = Native.encrypt(conn, "writing is still allowed")
+
+    # Later input is discarded at once, whatever its size.
+    garbage = :binary.copy(<<0x17>>, @max)
+
+    for _ <- 1..100 do
+      assert {:ok, "", "", :read_closed} = Native.feed(conn, garbage)
+    end
   end
 
   test "close_write sends close_notify after the data, once", ctx do
@@ -146,14 +153,21 @@ defmodule Teals.NativeConnectionTest do
     assert {:error, :write_closed} = Native.encrypt(conn, "late")
     assert {:ok, "bye"} = :ssl.recv(tls, 0, 5000)
 
-    # Reading continues after our close_notify.
+    # Reading continues after our close_notify, and a key update the client
+    # requests gets no reply: nothing follows close_notify.
+    :ok = :ssl.update_keys(tls, :read_write)
     :ok = :ssl.send(tls, "still sending")
-    assert read_bytes(sock, conn, 13) == "still sending"
+    assert read_silently(sock, conn, 13) == "still sending"
 
     # OTP's client reports the end only at the TCP FIN, which the connection
     # process sends after close_notify (section 4 of the tasks).
     :ok = :gen_tcp.shutdown(sock, :write)
     assert {:error, :closed} = :ssl.recv(tls, 0, 5000)
+
+    # A record that fails to decrypt ends the connection without an alert.
+    forged = <<0x17, 3, 3, 0, 32>> <> :binary.copy(<<0xAB>>, 32)
+    assert {:error, {:tls, _}, ""} = Native.feed(conn, forged)
+    assert {:error, :closed, ""} = Native.feed(conn, "x")
   end
 
   test "no client certificate and no ALPN", ctx do
@@ -187,6 +201,17 @@ defmodule Teals.NativeConnectionTest do
     assert_raise ArgumentError, fn -> Native.encrypt(conn, big) end
     assert_raise ArgumentError, fn -> Native.feed(conn, big) end
     assert_raise ArgumentError, fn -> Native.feed_handshake(conn, big) end
+  end
+
+  # Reads like read_bytes/4 and asserts the connection produces no ciphertext.
+  defp read_silently(sock, conn, size, acc \\ "") do
+    if byte_size(acc) >= size do
+      acc
+    else
+      {:ok, data} = :gen_tcp.recv(sock, 0, 5000)
+      {:ok, plain, "", :open} = Native.feed(conn, data)
+      read_silently(sock, conn, size, acc <> plain)
+    end
   end
 
   defp read_bytes(sock, conn, size, acc \\ "") do
