@@ -15,6 +15,12 @@ crate-type = ["cdylib"]
 rustler = "0.39"
 teals_core = { path = "core" }
 
+[features]
+# A NIF that panics on purpose, for the test that a panic stays an exception.
+# Only this repository's own builds enable it (config/config.exs); release
+# artifacts and consumers' source builds never do.
+test-panic = []
+
 # teals_core holds the TLS engine and its tests. A test binary of this crate
 # would need the BEAM's enif_* symbols, which Linux linkers refuse to leave
 # unresolved, so this crate has no Rust tests of its own.

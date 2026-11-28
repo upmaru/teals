@@ -21,7 +21,10 @@ description = "Format, compile, Credo, cargo fmt, clippy and tests, Elixir tests
 run = [
   "mix format --check-formatted",
   "cargo fmt --manifest-path native/teals_nif/Cargo.toml --all --check",
-  "cargo clippy --manifest-path native/teals_nif/Cargo.toml --locked --workspace --all-targets -- -D warnings",
+  # Clippy builds the NIF with the dev profile and `mix compile` with the
+  # release profile; compile_error! in Rustler and in the crate fails either if
+  # panics would abort. --all-features includes the test-panic NIF.
+  "cargo clippy --manifest-path native/teals_nif/Cargo.toml --locked --workspace --all-targets --all-features -- -D warnings",
   # Only teals_core has Rust tests: a test binary of the NIF crate cannot link
   # without the BEAM on Linux.
   "cargo test --manifest-path native/teals_nif/Cargo.toml --locked -p teals_core",
