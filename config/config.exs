@@ -7,3 +7,12 @@ config :rustler_precompiled, :force_build, teals: true
 # Adds Teals.Native.connection_panic/1 for the panic test. Development and test
 # builds share priv/native, so both enable it.
 config :teals, :native_features, ["test-panic"]
+
+# native/teals_nif/asan.sh builds the NIF with AddressSanitizer into
+# priv/asan and runs the tests with MIX_ENV=asan, which loads that library and
+# builds none. Its own environment keeps it out of the test build.
+if config_env() == :asan do
+  config :teals, Teals.Native,
+    skip_compilation?: true,
+    load_from: {:teals, "priv/asan/teals_nif"}
+end

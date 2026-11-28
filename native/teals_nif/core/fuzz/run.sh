@@ -7,11 +7,11 @@
 # dispatch with fuzz_seconds).
 #
 # cargo-fuzz needs a nightly toolchain. CI pins nightly-2026-11-28; set
-# TEALS_FUZZ_TOOLCHAIN to use another one locally.
+# TEALS_NIGHTLY to use another one locally.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-toolchain="${TEALS_FUZZ_TOOLCHAIN:-nightly-2026-11-28}"
+toolchain="${TEALS_NIGHTLY:-nightly-2026-11-28}"
 seconds="${FUZZ_SECONDS:-60}"
 
 for target in der handshake session; do

@@ -20,6 +20,10 @@ run = "openspec validate --all --strict --no-interactive"
 description = "Run each fuzz target for FUZZ_SECONDS (default 60) on a nightly toolchain"
 run = "native/teals_nif/core/fuzz/run.sh"
 
+[tasks.asan]
+description = "Run the teals_core and Elixir tests under AddressSanitizer on a nightly toolchain"
+run = "native/teals_nif/asan.sh"
+
 [tasks.check]
 description = "Format, compile, Credo, cargo fmt, clippy and tests, Elixir tests and OpenSpec validation"
 run = [
