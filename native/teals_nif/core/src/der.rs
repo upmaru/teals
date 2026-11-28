@@ -6,7 +6,7 @@
 type Element<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
 
 /// Reads one DER element. Definite lengths of up to four length bytes only.
-pub(crate) fn tlv(input: &[u8]) -> Option<Element<'_>> {
+pub fn tlv(input: &[u8]) -> Option<Element<'_>> {
     let (&tag, after) = input.split_first()?;
     let (&first, after) = after.split_first()?;
     let (len, after) = if first < 0x80 {
@@ -36,7 +36,7 @@ const VERSION: u8 = 0xa0;
 
 /// The SubjectPublicKeyInfo of an X.509 certificate of any version, read
 /// without interpreting anything else in the certificate.
-pub(crate) fn spki(cert: &[u8]) -> Option<&[u8]> {
+pub fn spki(cert: &[u8]) -> Option<&[u8]> {
     let (SEQUENCE, _, cert, _) = tlv(cert)? else {
         return None;
     };
@@ -72,7 +72,7 @@ const ED448: &[u8] = &[0x2b, 0x65, 0x71];
 
 /// The kind of key in a SubjectPublicKeyInfo.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum KeyKind {
+pub enum KeyKind {
     EcdsaP256,
     EcdsaP384,
     EcdsaP521,
@@ -87,7 +87,7 @@ pub(crate) enum KeyKind {
 
 impl KeyKind {
     /// Whether rustls with `ring` can sign with this key as a server.
-    pub(crate) fn server_supported(&self) -> bool {
+    pub fn server_supported(&self) -> bool {
         match self {
             KeyKind::EcdsaP256 | KeyKind::EcdsaP384 | KeyKind::Ed25519 => true,
             KeyKind::Rsa(bits) => (2048..=4096).contains(bits),
@@ -95,7 +95,7 @@ impl KeyKind {
         }
     }
 
-    pub(crate) fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         match self {
             KeyKind::EcdsaP256 => "ECDSA P-256".into(),
             KeyKind::EcdsaP384 => "ECDSA P-384".into(),
@@ -111,7 +111,7 @@ impl KeyKind {
 }
 
 /// Names the key in a SubjectPublicKeyInfo.
-pub(crate) fn key_kind(spki: &[u8]) -> Option<KeyKind> {
+pub fn key_kind(spki: &[u8]) -> Option<KeyKind> {
     let (SEQUENCE, _, spki, _) = tlv(spki)? else {
         return None;
     };
@@ -173,7 +173,7 @@ mod tests {
     macro_rules! fixture {
         ($name:literal) => {
             include_str!(concat!(
-                "../../../test/fixtures/identity/",
+                "../../../../test/fixtures/identity/",
                 $name,
                 "/cert.pem"
             ))

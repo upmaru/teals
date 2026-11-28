@@ -20,9 +20,11 @@ run = "openspec validate --all --strict --no-interactive"
 description = "Format, compile, Credo, cargo fmt, clippy and tests, Elixir tests and OpenSpec validation"
 run = [
   "mix format --check-formatted",
-  "cargo fmt --manifest-path native/teals_nif/Cargo.toml --check",
-  "cargo clippy --manifest-path native/teals_nif/Cargo.toml --locked --all-targets -- -D warnings",
-  "cargo test --manifest-path native/teals_nif/Cargo.toml --locked",
+  "cargo fmt --manifest-path native/teals_nif/Cargo.toml --all --check",
+  "cargo clippy --manifest-path native/teals_nif/Cargo.toml --locked --workspace --all-targets -- -D warnings",
+  # Only teals_core has Rust tests: a test binary of the NIF crate cannot link
+  # without the BEAM on Linux.
+  "cargo test --manifest-path native/teals_nif/Cargo.toml --locked -p teals_core",
   "mix compile --warnings-as-errors",
   "mix credo --strict",
   "MIX_ENV=test mix do compile --warnings-as-errors + test --warnings-as-errors",
