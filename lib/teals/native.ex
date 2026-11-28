@@ -12,6 +12,9 @@ defmodule Teals.Native do
     base_url: "https://github.com/upmaru/teals/releases/download/v#{version}",
     version: version,
     force_build: System.get_env("TEALS_BUILD") in ["1", "true"],
+    # Passed to Cargo only for a source build; set by this repository's own
+    # config, never by a consumer's.
+    features: Application.compile_env(:teals, :native_features, []),
     nif_versions: ["2.17"],
     targets: ~w(aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
 
@@ -36,6 +39,9 @@ defmodule Teals.Native do
   def peer_certificate(_conn), do: err()
   # Binary or nil.
   def alpn_protocol(_conn), do: err()
+  # Panics while holding the connection's lock. Only builds with the
+  # test-panic feature have it; otherwise this stub remains.
+  def connection_panic(_conn), do: err()
 
   defp err, do: :erlang.nif_error(:nif_not_loaded)
 end

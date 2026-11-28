@@ -172,6 +172,15 @@ fn peer_certificate<'a>(
     Ok(session.peer_certificate().map(|der| binary(env, der)))
 }
 
+/// Panics while holding the connection's lock, for the test that a panic
+/// raises in the caller and leaves other connections working.
+#[cfg(feature = "test-panic")]
+#[rustler::nif]
+fn connection_panic(conn: ResourceArc<Connection>) -> Result<(), rustler::Error> {
+    let _session = conn.lock()?;
+    panic!("forced by a test");
+}
+
 #[rustler::nif]
 fn alpn_protocol<'a>(
     env: Env<'a>,
