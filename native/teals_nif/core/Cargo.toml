@@ -1,0 +1,13 @@
+[package]
+name = "teals_core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0"
+publish = false
+
+# The TLS engine without Rustler, so its tests and fuzz targets link without the
+# BEAM. Profiles, including `panic = "unwind"`, come from the workspace root.
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

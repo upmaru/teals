@@ -6,11 +6,13 @@ Cowboy stream handler. Keep it a library: no application callback, listener,
 process or state may start merely because a host loads or starts the
 dependency. Ranch and Cowboy stay optional dependencies.
 
-Native code rules: the crate forbids `unsafe` code of its own, performs no I/O
-(Elixir owns the socket), bounds the work in one call on a normal scheduler,
-runs handshake input on dirty CPU schedulers, and builds with
-`panic = "unwind"` in every profile. Key material stays inside the NIF's
-configuration handle. Only TLS 1.3 is offered.
+Native code rules: the crates forbid `unsafe` code of their own, perform no I/O
+(Elixir owns the socket), bound the work in one call on a normal scheduler,
+run handshake input on dirty CPU schedulers, and build with
+`panic = "unwind"` in every profile. The TLS engine lives in `teals_core`,
+which has no Rustler so its tests and fuzz targets link without the BEAM;
+`teals_nif` only wraps it. Key material stays inside the NIF's configuration
+handle. Only TLS 1.3 is offered.
 
 Use OpenSpec for behaviour changes and validate planning before
 implementation. The active change is `add-half-close-tls-server`; keep its

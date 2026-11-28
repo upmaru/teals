@@ -13,7 +13,13 @@ crate-type = ["cdylib"]
 
 [dependencies]
 rustler = "0.39"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+teals_core = { path = "core" }
+
+# teals_core holds the TLS engine and its tests. A test binary of this crate
+# would need the BEAM's enif_* symbols, which Linux linkers refuse to leave
+# unresolved, so this crate has no Rust tests of its own.
+[workspace]
+members = ["core"]
 
 # A Rust panic must surface as an Erlang exception, never abort the VM.
 [profile.dev]

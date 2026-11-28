@@ -192,11 +192,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "teals_core"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+]
+
+[[package]]
 name = "teals_nif"
 version = "0.1.0"
 dependencies = [
  "rustler",
- "rustls",
+ "teals_core",
 ]
 
 [[package]]

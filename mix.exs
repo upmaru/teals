@@ -31,6 +31,7 @@ defmodule Teals.MixProject do
       licenses: ["Apache-2.0"],
       links: %{"GitHub" => @source_url, "Changelog" => "#{@source_url}/blob/main/CHANGELOG.md"},
       files: ~w(lib native/teals_nif/src native/teals_nif/Cargo.toml native/teals_nif/Cargo.lock
+                native/teals_nif/core/src native/teals_nif/core/Cargo.toml
                 checksum-Elixir.Teals.Native.exs mix.exs README.md CHANGELOG.md LICENSE NOTICE)
     ]
   end

@@ -127,6 +127,12 @@ The NIF holds a `ServerConnection` and does no I/O: `feed`, `encrypt`,
 `close_write` and queries. Elixir keeps socket ownership, timeouts and
 backpressure.
 
+The engine is a plain Rust library crate, `teals_core`, with no Rustler; the
+`teals_nif` crate only converts terms and holds resources. A test or fuzz
+binary built from a Rustler crate needs the BEAM's `enif_*` symbols, which
+Linux linkers refuse to leave unresolved, so the engine's tests and fuzz
+targets build against `teals_core`.
+
 Alternatives: OTP `:ssl` cannot do this today. `ex_ssl` (a TLS stack in Elixir
 and OTP) is young, describes itself as not security certified, and its server
 did not support half-close in 1.0.0. Writing a TLS state machine here is
