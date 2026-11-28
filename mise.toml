@@ -16,15 +16,22 @@ run = "mix deps.get"
 description = "Validate all OpenSpec artifacts strictly"
 run = "openspec validate --all --strict --no-interactive"
 
+[tasks.fuzz]
+description = "Run each fuzz target for FUZZ_SECONDS (default 60) on a nightly toolchain"
+run = "native/teals_nif/core/fuzz/run.sh"
+
 [tasks.check]
 description = "Format, compile, Credo, cargo fmt, clippy and tests, Elixir tests and OpenSpec validation"
 run = [
   "mix format --check-formatted",
   "cargo fmt --manifest-path native/teals_nif/Cargo.toml --all --check",
+  "cargo fmt --manifest-path native/teals_nif/core/fuzz/Cargo.toml --all --check",
   # Clippy builds the NIF with the dev profile and `mix compile` with the
   # release profile; compile_error! in Rustler and in the crate fails either if
   # panics would abort. --all-features includes the test-panic NIF.
   "cargo clippy --manifest-path native/teals_nif/Cargo.toml --locked --workspace --all-targets --all-features -- -D warnings",
+  # The fuzz targets type-check on stable; running them needs nightly (mise run fuzz).
+  "cargo clippy --manifest-path native/teals_nif/core/fuzz/Cargo.toml --locked --all-targets -- -D warnings",
   # Only teals_core has Rust tests: a test binary of the NIF crate cannot link
   # without the BEAM on Linux.
   "cargo test --manifest-path native/teals_nif/Cargo.toml --locked -p teals_core",

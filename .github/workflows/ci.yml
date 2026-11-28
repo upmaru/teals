@@ -7,6 +7,10 @@ on:
   push:
     branches: [develop, main]
   workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: Seconds per fuzz target (an hour before a release)
+        default: '60'
 permissions:
   contents: read
 jobs:
@@ -42,3 +46,35 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-
       - run: mise exec -- mix local.hex --force && mise exec -- mix local.rebar --force && mise exec -- mix deps.get
       - run: mise run check
+  fuzz:
+    runs-on: ubuntu-24.04
+    # Three targets for fuzz_seconds each, plus the build; a manual run before
+    # a release takes about three hours.
+    timeout-minutes: 240
+    env:
+      FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '60' }}
+      TEALS_FUZZ_TOOLCHAIN: nightly-2026-11-28
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - run: rustup toolchain install "$TEALS_FUZZ_TOOLCHAIN" --profile minimal
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-fuzz
+            ~/.cargo/registry
+            native/teals_nif/core/fuzz/target
+          key: fuzz-${{ hashFiles('native/teals_nif/core/fuzz/Cargo.lock', 'native/teals_nif/Cargo.lock') }}-${{ env.TEALS_FUZZ_TOOLCHAIN }}
+          restore-keys: fuzz-
+      - run: command -v cargo-fuzz || cargo install cargo-fuzz --version 0.13.2 --locked
+      # The corpus grows from run to run.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native/teals_nif/core/fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - run: native/teals_nif/core/fuzz/run.sh
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: native/teals_nif/core/fuzz/artifacts

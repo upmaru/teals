@@ -13,6 +13,12 @@ teals-*.tar
 /native/teals_nif/target/
 /priv/native/
 
+# Fuzzing outputs
+/native/teals_nif/core/fuzz/target/
+/native/teals_nif/core/fuzz/corpus/
+/native/teals_nif/core/fuzz/artifacts/
+/native/teals_nif/core/fuzz/coverage/
+
 # Local credentials
 .env
 .env.*
