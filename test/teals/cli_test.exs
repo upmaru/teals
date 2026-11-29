@@ -233,7 +233,12 @@ defmodule Teals.CliTest do
   # Every handshake was refused for this reason, so no request was served.
   defp assert_refused(connections, reason) do
     assert [_ | _] = refusals = refusals(connections)
-    for {:refused, {:tls, message}} <- refusals, do: assert(message =~ reason)
+
+    for refusal <- refusals do
+      assert {:refused, {:tls, message}} = refusal
+      assert message =~ reason
+    end
+
     assert served(connections) == []
   end
 
