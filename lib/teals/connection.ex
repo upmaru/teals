@@ -141,7 +141,7 @@ defmodule Teals.Connection do
   def handle_call({:send, <<>>}, _from, state), do: {:reply, :ok, state}
 
   def handle_call({:send, data}, from, state) do
-    sends = :queue.in({from, data, send_timer(state)}, state.sends)
+    sends = :queue.in({from, data, send_timer(state.send_timeout)}, state.sends)
     {:noreply, pump(%{state | sends: sends})}
   end
 
@@ -397,7 +397,7 @@ defmodule Teals.Connection do
             pump(%{write(state, ciphertext) | sends: sends})
 
           {:ok, ciphertext} ->
-            sends = :queue.in_r({from, rest, send_timer(state)}, sends)
+            sends = :queue.in_r({from, rest, restart_send_timer(timer)}, sends)
             pump(%{write(state, ciphertext) | sends: sends})
 
           {:error, reason} ->
@@ -414,17 +414,21 @@ defmodule Teals.Connection do
 
   defp split(data), do: {data, <<>>}
 
-  # A timer carries its own token, so a cancelled timer's message, already
-  # delivered, never times out the send that restarted it.
-  defp send_timer(%{send_timeout: :infinity}), do: nil
+  # A send keeps the send_timeout it started with. A timer carries its own
+  # token, so a cancelled timer's message, already delivered, never times out
+  # the send that restarted it.
+  defp send_timer(:infinity), do: nil
 
-  defp send_timer(state) do
+  defp send_timer(timeout) do
     token = make_ref()
-    {token, Process.send_after(self(), {:send_timeout, token}, state.send_timeout)}
+    {timeout, token, Process.send_after(self(), {:send_timeout, token}, timeout)}
   end
 
+  defp restart_send_timer(nil), do: nil
+  defp restart_send_timer({timeout, _token, _timer}), do: send_timer(timeout)
+
   defp cancel_send_timer(nil), do: :ok
-  defp cancel_send_timer({_token, timer}), do: cancel(timer)
+  defp cancel_send_timer({_timeout, _token, timer}), do: cancel(timer)
 
   defp take_send(sends, token) do
     {before, rest} = Enum.split_while(:queue.to_list(sends), &(not timed_out?(&1, token)))
@@ -435,7 +439,7 @@ defmodule Teals.Connection do
     end
   end
 
-  defp timed_out?({_from, _data, {token, _timer}}, token), do: true
+  defp timed_out?({_from, _data, {_timeout, token, _timer}}, token), do: true
   defp timed_out?(_send, _token), do: false
 
   defp reply_sends(state, reply) do

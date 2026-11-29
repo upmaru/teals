@@ -289,6 +289,14 @@ defmodule Teals.ConnectionTest do
 
   defp queued(socket), do: :sys.get_state(socket.pid).queued
 
+  defp wait_for_sends(socket, count, tries \\ 500) do
+    cond do
+      :queue.len(:sys.get_state(socket.pid).sends) == count -> :ok
+      tries == 0 -> flunk("#{count} sends never waited")
+      true -> Process.sleep(10) && wait_for_sends(socket, count, tries - 1)
+    end
+  end
+
   describe "send" do
     test "any process may send, in order", ctx do
       {socket, tls} = open(ctx)
@@ -329,6 +337,30 @@ defmodule Teals.ConnectionTest do
       assert Task.await(sender) == :ok
     end
 
+    test "waiting sends go out in the order they arrived", ctx do
+      {socket, tls} = open(ctx)
+      first = :crypto.strong_rand_bytes(8 * 1024 * 1024)
+      senders = [Task.async(fn -> Teals.send(socket, first) end)]
+      wait_for_sends(socket, 1)
+
+      # Each joins the queue before the next starts, behind the first, which
+      # waits on a peer that is not reading.
+      senders =
+        Enum.reduce(1..3, senders, fn byte, senders ->
+          sender = Task.async(fn -> Teals.send(socket, :binary.copy(<<byte>>, 65_536)) end)
+          wait_for_sends(socket, byte + 1)
+          senders ++ [sender]
+        end)
+
+      data = ssl_recv_all(tls, byte_size(first) + 3 * 65_536)
+      assert Enum.map(senders, &Task.await/1) == [:ok, :ok, :ok, :ok]
+
+      assert data ==
+               first <>
+                 :binary.copy(<<1>>, 65_536) <>
+                 :binary.copy(<<2>>, 65_536) <> :binary.copy(<<3>>, 65_536)
+    end
+
     test "concurrent sends never interleave", ctx do
       {socket, tls} = open(ctx)
       size = 1024 * 1024
@@ -356,6 +388,45 @@ defmodule Teals.ConnectionTest do
       assert System.monotonic_time(:millisecond) - started < 5000
       assert Process.alive?(socket.pid)
       assert Teals.send(socket, "more") == {:error, :timeout}
+    end
+
+    test "send_timeout counts from the last progress, not from the start", ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.setopts(socket, send_timeout: 500) == :ok
+      payload = :crypto.strong_rand_bytes(8 * 1024 * 1024)
+      started = System.monotonic_time(:millisecond)
+      sender = Task.async(fn -> Teals.send(socket, payload) end)
+
+      # 256 KiB every 50 ms: the send takes over a second, and never pauses
+      # for 500 ms.
+      received =
+        for _ <- 1..32 do
+          Process.sleep(50)
+          {:ok, data} = :ssl.recv(tls, 256 * 1024, 5000)
+          data
+        end
+
+      assert Task.await(sender, 5000) == :ok
+      assert IO.iodata_to_binary(received) == payload
+      assert System.monotonic_time(:millisecond) - started > 1000
+    end
+
+    test "a waiting send keeps the send_timeout it started with", ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.setopts(socket, send_timeout: 300) == :ok
+
+      sender =
+        Task.async(fn -> Teals.send(socket, :crypto.strong_rand_bytes(32 * 1024 * 1024)) end)
+
+      wait_for_sends(socket, 1)
+
+      # Changed for later sends only. The peer then reads a little, which
+      # restarts the waiting send's timer, and stops.
+      assert Task.async(fn -> Teals.setopts(socket, send_timeout: :infinity) end) |> Task.await() ==
+               :ok
+
+      {:ok, _} = :ssl.recv(tls, 1024 * 1024, 5000)
+      assert Task.await(sender, 5000) == {:error, :timeout}
     end
 
     test "send_timeout_close closes the connection on a timeout", ctx do
