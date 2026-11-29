@@ -397,12 +397,14 @@ defmodule Teals.Connection do
   # A waiting recv first, else an active owner.
   defp serve(%{recv: nil} = state), do: deliver(state)
 
+  # Another process may have made the socket active while the recv waited:
+  # once the recv is answered, the owner gets the rest as messages.
   defp serve(%{recv: {from, length, {_ref, timer}}} = state) do
     case take(state, length) do
       {:reply, reply, state} ->
         cancel(timer)
         GenServer.reply(from, reply)
-        %{state | recv: nil}
+        deliver(%{state | recv: nil})
 
       :wait ->
         arm(state)

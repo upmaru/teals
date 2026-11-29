@@ -677,6 +677,24 @@ defmodule Teals.ConnectionTest do
   defp raw({:sslsocket, {:gen_tcp, raw, _, _}, _}), do: raw
 
   describe "active mode" do
+    test "set by another process while a recv waits, it takes over after that recv", ctx do
+      {socket, tls} = open(ctx)
+
+      other =
+        spawn(fn ->
+          receive do: (:go -> :ok)
+          :ok = Teals.setopts(socket, active: true)
+          :ok = :ssl.send(tls, "abc")
+        end)
+
+      Process.send_after(other, :go, 100)
+      assert Teals.recv(socket, 1, 5000) == {:ok, "a"}
+      assert_receive {:teals, ^socket, "bc"}, 5000
+
+      :ok = :ssl.send(tls, "more")
+      assert_receive {:teals, ^socket, "more"}, 5000
+    end
+
     test "active: :once delivers one message, then waits for the next arm", ctx do
       {socket, tls} = open(ctx)
       :ok = :ssl.send(tls, "one")
