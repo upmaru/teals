@@ -214,7 +214,7 @@ defmodule Teals.GoClientTest do
       # close_notify queues behind that send.
       data = :crypto.strong_rand_bytes(16 * @mib)
       sender = Task.async(fn -> Teals.send(socket, data) end)
-      Process.sleep(200)
+      wait_for_sends(socket, 1)
       proceed(client)
       assert {request, :closed} = recv_to_end(socket)
       assert [{_, _, _}, {:shutdown, nil}] = :queue.to_list(:sys.get_state(socket.pid).sends)
@@ -339,19 +339,29 @@ defmodule Teals.GoClientTest do
       assert received(result) == digest(add(stream(), first))
       assert result["end"] == "abandoned"
 
-      assert {:error, reason} = send_until_error(socket, System.monotonic_time(:millisecond))
+      sender = Task.async(fn -> send_until_error(socket) end)
+
+      result = Task.yield(sender, 10_000) || Task.shutdown(sender, :brutal_kill)
+      assert result, "sending did not fail within 10 s"
+      assert {:ok, {:error, reason}} = result
       assert reason in [:econnreset, :epipe, :closed, :enotconn]
       assert Teals.send(socket, "late") == {:error, :closed}
       assert Teals.recv(socket, 0, 1000) == {:error, :closed}
     end
   end
 
-  defp send_until_error(socket, started) do
-    assert System.monotonic_time(:millisecond) - started < 10_000, "sends kept succeeding"
-
+  defp send_until_error(socket) do
     case Teals.send(socket, :crypto.strong_rand_bytes(256 * 1024)) do
-      :ok -> send_until_error(socket, started)
+      :ok -> send_until_error(socket)
       error -> error
+    end
+  end
+
+  defp wait_for_sends(socket, count, tries \\ 500) do
+    cond do
+      :queue.len(:sys.get_state(socket.pid).sends) == count -> :ok
+      tries == 0 -> flunk("#{count} sends never waited")
+      true -> Process.sleep(10) && wait_for_sends(socket, count, tries - 1)
     end
   end
 end
