@@ -1,6 +1,6 @@
 defmodule Teals.NativeConnectionTest do
   # The connection NIFs driven over a real TCP socket by a minimal loop, against
-  # an OTP :ssl client. The library's own connection process comes later.
+  # an OTP :ssl client. Teals.ConnectionTest covers the connection process.
   use ExUnit.Case, async: true
 
   # The TLS 1.2 client logs the server's alert.
