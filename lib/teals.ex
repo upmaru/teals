@@ -166,7 +166,7 @@ defmodule Teals do
   With `length` 0 it returns all the data available, waiting for some if there
   is none. Otherwise it returns exactly `length` bytes, except that once
   reading has ended the remaining bytes come back even if fewer, before the
-  reason.
+  reason. With `timeout` 0 it takes what has already arrived without waiting.
 
   Errors:
 

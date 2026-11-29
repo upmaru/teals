@@ -7,8 +7,9 @@ defmodule Teals.Connection do
   #
   # TCP is read only during the handshake and while a passive recv waits, one
   # `active: :once` read at a time, and fed to the NIF in chunks of at most
-  # 64 KiB. Plaintext that arrives beyond what a recv asked for stays in the
-  # buffer for the next one.
+  # 64 KiB; a recv with timeout 0 reads what has already arrived instead.
+  # Plaintext that arrives beyond what a recv asked for stays in the buffer
+  # for the next one.
 
   use GenServer
 
@@ -109,7 +110,7 @@ defmodule Teals.Connection do
         {:reply, reply, state}
 
       :wait when timeout == 0 ->
-        {:reply, {:error, :timeout}, state}
+        poll(%{state | recv: {from, length, {make_ref(), nil}}})
 
       :wait ->
         ref = make_ref()
@@ -156,9 +157,11 @@ defmodule Teals.Connection do
 
   def handle_info(:handshake_timeout, %{phase: :handshaking} = state), do: fail(state, :timeout)
 
+  # Nothing waits any more, so reading stops; a delivery already on its way
+  # is kept for the next recv.
   def handle_info({:recv_timeout, ref}, %{recv: {from, _, {ref, _}}} = state) do
     GenServer.reply(from, {:error, :timeout})
-    {:noreply, %{state | recv: nil}}
+    {:noreply, disarm(%{state | recv: nil})}
   end
 
   def handle_info({:written, writer, bytes}, %{writer: writer} = state),
@@ -246,6 +249,32 @@ defmodule Teals.Connection do
     end
   end
 
+  # A recv with timeout 0 reads, as :gen_tcp.recv/3 does, what has already
+  # arrived, until it can answer; when nothing more has arrived it times out.
+  defp poll(%{recv: {_from, length, _timer}} = state) do
+    case take(state, length) do
+      {:reply, reply, state} ->
+        {:reply, reply, %{state | recv: nil}}
+
+      :wait ->
+        case read_now(state) do
+          {:ok, state} -> poll(state)
+          :empty -> {:reply, {:error, :timeout}, %{state | recv: nil}}
+          {:error, reason, state} -> fail(state, reason)
+        end
+    end
+  end
+
+  # Called only while reading is open and no `active: :once` read is pending.
+  defp read_now(state) do
+    case :gen_tcp.recv(state.tcp, 0, 0) do
+      {:ok, data} -> feed(state, data)
+      {:error, :timeout} -> :empty
+      {:error, :closed} -> {:ok, %{state | read: :truncated}}
+      {:error, reason} -> {:ok, %{state | read: {:error, reason}}}
+    end
+  end
+
   # What a recv of `length` bytes gets now, or :wait. Length 0 takes all that
   # is buffered. Once reading has ended, a shorter remainder is returned
   # before the reason.
@@ -275,6 +304,13 @@ defmodule Teals.Connection do
       :ok -> %{state | armed: true}
       {:error, reason} -> serve(%{state | read: {:error, reason}})
     end
+  end
+
+  defp disarm(%{armed: false} = state), do: state
+
+  defp disarm(state) do
+    :inet.setopts(state.tcp, active: false)
+    %{state | armed: false}
   end
 
   ## Writing and closing

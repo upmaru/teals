@@ -208,6 +208,34 @@ defmodule Teals.ConnectionTest do
       assert Task.await(sender) == :ok
     end
 
+    test "with timeout 0 takes what has already arrived", ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.recv(socket, 0, 0) == {:error, :timeout}
+
+      # The data waits in the kernel, as nothing reads it.
+      :ok = :ssl.send(tls, "polled")
+      Process.sleep(100)
+      assert Teals.recv(socket, 0, 0) == {:ok, "polled"}
+
+      :ok = :ssl.send(tls, "abc")
+      Process.sleep(100)
+      assert Teals.recv(socket, 4, 0) == {:error, :timeout}
+      :ok = :ssl.send(tls, "d")
+      Process.sleep(100)
+      assert Teals.recv(socket, 4, 0) == {:ok, "abcd"}
+    end
+
+    test "stops reading TCP when a recv times out", ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.recv(socket, 0, 100) == {:error, :timeout}
+      {:ok, [recv_oct: before]} = :inet.getstat(socket.tcp, [:recv_oct])
+
+      :ok = :ssl.send(tls, "unasked")
+      Process.sleep(100)
+      assert {:ok, [recv_oct: ^before]} = :inet.getstat(socket.tcp, [:recv_oct])
+      assert Teals.recv(socket, 0, 5000) == {:ok, "unasked"}
+    end
+
     test "times out without losing later data", ctx do
       {socket, tls} = open(ctx)
       assert Teals.recv(socket, 0, 0) == {:error, :timeout}
