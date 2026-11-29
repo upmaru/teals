@@ -69,7 +69,7 @@ defmodule Teals.NativeConnectionTest do
 
         if rest == <<>>, do: {:ok, plain, state}, else: feed_chunks(sock, conn, fun, rest, plain)
 
-      {:error, reason, out} ->
+      {:error, reason, _plain, out} ->
         :gen_tcp.send(sock, out)
         {:error, reason}
     end
@@ -176,8 +176,8 @@ defmodule Teals.NativeConnectionTest do
 
     # A record that fails to decrypt ends the connection without an alert.
     forged = <<0x17, 3, 3, 0, 32>> <> :binary.copy(<<0xAB>>, 32)
-    assert {:error, {:tls, _}, ""} = Native.feed(conn, forged)
-    assert {:error, :closed, ""} = Native.feed(conn, "x")
+    assert {:error, {:tls, _}, "", ""} = Native.feed(conn, forged)
+    assert {:error, :closed, "", ""} = Native.feed(conn, "x")
   end
 
   test "no client certificate and no ALPN", ctx do

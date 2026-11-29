@@ -350,6 +350,66 @@ defmodule Teals.GoClientTest do
     end
   end
 
+  describe "corrupted records" do
+    # The records before the broken one are delivered, even when they arrive
+    # in the same TCP read; the broken one fails the connection, the client
+    # receives the alert and the owner is told once.
+    # For a length over the limit or an unknown content type rustls sends
+    # decode_error, where RFC 8446 names record_overflow and unexpected_message.
+    for {kind, alert} <- [
+          {"tag", "bad record MAC"},
+          {"length", "error decoding message"},
+          {"type", "error decoding message"}
+        ] do
+      test "a record with a broken #{kind}, passive", ctx do
+        client = go(ctx, "corrupt", ["-send", 100_000, "-corrupt", unquote(kind)])
+        socket = accept(ctx)
+
+        # A recv answered with the last records ends with the connection
+        # gone; one waiting on an empty buffer gets the failure itself.
+        assert {request, reason} = recv_to_end(socket)
+        assert reason == :closed or match?({:tls, _}, reason)
+        assert_receive {:teals_error, ^socket, {:tls, _}}
+        result = await(client)
+        assert sent(result) == request
+        assert result["end"] == "remote error: tls: " <> unquote(alert)
+        assert Teals.recv(socket, 0, 1000) == {:error, :closed}
+      end
+    end
+
+    test "a record with a broken tag, active", ctx do
+      client = go(ctx, "corrupt", ["-send", 100_000, "-corrupt", "tag"])
+      socket = accept(ctx)
+
+      :ok = Teals.setopts(socket, active: true)
+      assert {request, {:teals_error, ^socket, {:tls, _}}} = active_to_end(socket)
+      refute_receive {:teals_error, ^socket, _}, 200
+      result = await(client)
+      assert sent(result) == request
+      assert result["end"] == "remote error: tls: bad record MAC"
+    end
+  end
+
+  describe "bytes after the peer's close_notify" do
+    # They arrive in the same TCP read as close_notify and are discarded:
+    # reading ends at read EOF as usual, and the reply still reaches the client.
+    for trail <- ["garbage", "record"] do
+      test "#{trail} is ignored", ctx do
+        client = go(ctx, "reply", ["-send", @mib, "-trail", unquote(trail)])
+        socket = accept(ctx)
+
+        assert {request, :read_closed} = recv_to_end(socket)
+        reply = send_random(socket, @mib)
+        assert Teals.shutdown(socket, :write) == :ok
+
+        result = await(client)
+        assert sent(result) == request
+        assert received(result) == reply
+        assert result["end"] == "close_notify+fin"
+      end
+    end
+  end
+
   defp send_until_error(socket) do
     case Teals.send(socket, :crypto.strong_rand_bytes(256 * 1024)) do
       :ok -> send_until_error(socket)

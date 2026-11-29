@@ -103,7 +103,10 @@ certificate SHALL be available as DER.
 
 Data SHALL arrive in order and unmodified in both directions. One `send` call's
 bytes MUST NOT interleave with another's. When the peer does not read, `send`
-SHALL block instead of queueing without bound, and receiving MUST continue.
+SHALL block instead of queueing without bound, and receiving MUST continue. A
+record that fails to decrypt or parse SHALL end the connection with the TLS
+alert, after the data of the records before it reaches a waiting `recv` or an
+active owner.
 
 #### Scenario: Peer writes before reading
 
@@ -114,6 +117,13 @@ SHALL block instead of queueing without bound, and receiving MUST continue.
 
 - **WHEN** the peer stops reading during a large send
 - **THEN** the send blocks and queued ciphertext stays near the configured mark
+
+#### Scenario: Corrupted record
+
+- **WHEN** a record fails to decrypt after records that arrived intact, in the
+  same TCP read or earlier
+- **THEN** the owner reading the socket receives the data of those records,
+  then the failure once, and the client receives the alert
 
 #### Scenario: Send timeout
 

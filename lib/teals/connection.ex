@@ -266,7 +266,7 @@ defmodule Teals.Connection do
   def handle_info({:tcp, tcp, data}, %{tcp: tcp} = state) do
     case feed(%{state | armed: false}, data) do
       {:ok, state} -> {:noreply, progress(end_without_half_close(state))}
-      {:error, reason, state} -> fail(state, reason)
+      {:error, reason, state} -> fail_read(state, reason)
     end
   end
 
@@ -372,8 +372,8 @@ defmodule Teals.Connection do
         phase = if tls_state == :handshaking, do: :handshaking, else: :open
         {:ok, %{state | buffer: state.buffer <> plaintext, read: read, phase: phase}}
 
-      {:error, reason, ciphertext} ->
-        {:error, reason, write(state, ciphertext)}
+      {:error, reason, plaintext, ciphertext} ->
+        {:error, reason, %{write(state, ciphertext) | buffer: state.buffer <> plaintext}}
     end
   end
 
@@ -425,7 +425,7 @@ defmodule Teals.Connection do
         case read_now(state) do
           {:ok, state} -> poll(end_without_half_close(state))
           :empty -> {:reply, {:error, :timeout}, %{state | recv: nil}}
-          {:error, reason, state} -> fail(state, reason)
+          {:error, reason, state} -> fail_read(state, reason)
         end
     end
   end
@@ -717,6 +717,14 @@ defmodule Teals.Connection do
   # A failure ends the connection: the owner is told, whoever waits gets the
   # reason, the writer has until close_timeout to send what is queued (such as
   # the alert), and the socket closes.
+  # Input that fails after the handshake: the data of the records before it
+  # goes, as at the end of reading, to a waiting recv or an active owner, with
+  # the failure after it; then the connection fails.
+  defp fail_read(%{phase: :open, handshake: nil} = state, reason),
+    do: fail(serve(%{state | read: {:error, reason}}), reason)
+
+  defp fail_read(state, reason), do: fail(state, reason)
+
   defp fail(state, reason) do
     report_failure(state, reason)
     state = reply_waiting(state, {:error, reason})
@@ -727,6 +735,8 @@ defmodule Teals.Connection do
 
   # After the handshake, in any mode. While the socket is being handed over
   # the new owner is told, ahead of the old owner's messages.
+  defp report_failure(%{reported: true}, _reason), do: :ok
+
   defp report_failure(%{phase: :open, handshake: nil} = state, reason),
     do: send(state.owner, {:teals_error, state.socket, reason})
 

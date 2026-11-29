@@ -28,14 +28,16 @@ import (
 
 // spyConn sits between the TLS client and TCP. It records whether TCP reached
 // EOF, which tells a peer's close_notify (TLS returns io.EOF before TCP ends)
-// from a cut stream (Go's client returns io.EOF for both), and it can hold
-// written bytes to send them in one TCP write.
+// from a cut stream (Go's client returns io.EOF for both). It can hold written
+// bytes to send them, edited, in one TCP write, and it keeps the last write,
+// which after the handshake is one whole record.
 type spyConn struct {
 	net.Conn
 	mu     sync.Mutex
 	tcpEOF bool
 	hold   bool
 	held   []byte
+	last   []byte
 }
 
 func (c *spyConn) Read(b []byte) (int, error) {
@@ -55,19 +57,29 @@ func (c *spyConn) Write(b []byte) (int, error) {
 		c.mu.Unlock()
 		return len(b), nil
 	}
+	c.last = append(c.last[:0], b...)
 	c.mu.Unlock()
 	return c.Conn.Write(b)
 }
 
-// release stops holding and writes what was held in one call, leaving out the
-// last cut bytes.
-func (c *spyConn) release(cut int) error {
+// release stops holding and writes what was held in one call, after edit.
+func (c *spyConn) release(edit func([]byte) []byte) error {
 	c.mu.Lock()
-	held := c.held[:len(c.held)-cut]
+	held := c.held
 	c.hold, c.held = false, nil
 	c.mu.Unlock()
+	if edit != nil {
+		held = edit(held)
+	}
 	_, err := c.Conn.Write(held)
 	return err
+}
+
+// lastWrite returns a copy of the last bytes written to TCP.
+func (c *spyConn) lastWrite() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]byte(nil), c.last...)
 }
 
 func (c *spyConn) sawTCPEOF() bool {
@@ -119,6 +131,8 @@ func main() {
 	read := flag.Int64("read", 0, "abandon: bytes to read before closing")
 	fin := flag.Bool("fin", false, "reply: shut down the TCP write side after close_notify")
 	wait := flag.Bool("wait", false, "reply: read a line from stdin before sending, and another before reading")
+	trail := flag.String("trail", "", "reply: after close_notify, also send garbage or a copy of the last record")
+	corrupt := flag.String("corrupt", "", "corrupt: break the next record's tag, length or type")
 	flag.Parse()
 
 	c, err := dial(*addr, *ca)
@@ -128,7 +142,7 @@ func main() {
 
 	switch *name {
 	case "reply":
-		err = c.reply(*send, *fin, *wait)
+		err = c.reply(*send, *fin, *wait, *trail)
 	case "together":
 		err = c.together(*send)
 	case "load":
@@ -139,6 +153,8 @@ func main() {
 		err = c.truncate(*send, *cut)
 	case "abandon":
 		err = c.abandon(*send, *read)
+	case "corrupt":
+		err = c.corrupt(*send, *corrupt)
 	default:
 		err = fmt.Errorf("unknown case %q", *name)
 	}
@@ -249,8 +265,10 @@ func (c *client) closeTCPWrite() error {
 
 // reply: send a request, close_notify (and a FIN with fin), then read the
 // whole reply. With wait, each step starts when the test writes a line to
-// stdin.
-func (c *client) reply(n int64, fin, wait bool) error {
+// stdin. With trail, bytes follow close_notify in the same TCP write: 1000
+// random bytes ("garbage"), or the record before close_notify again
+// ("record").
+func (c *client) reply(n int64, fin, wait bool, trail string) error {
 	stdin := bufio.NewReader(os.Stdin)
 	if wait {
 		if _, err := stdin.ReadString('\n'); err != nil {
@@ -260,8 +278,22 @@ func (c *client) reply(n int64, fin, wait bool) error {
 	if err := c.write(n); err != nil {
 		return err
 	}
+	trailing, err := c.trailing(trail)
+	if err != nil {
+		return err
+	}
+	c.spy.hold = trailing != nil
 	if err := c.tls.CloseWrite(); err != nil {
 		return err
+	}
+	if trailing != nil {
+		// CloseWrite ends with the write deadline set to now.
+		if err := c.spy.Conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			return err
+		}
+		if err := c.spy.release(func(b []byte) []byte { return append(b, trailing...) }); err != nil {
+			return err
+		}
 	}
 	if fin {
 		if err := c.closeTCPWrite(); err != nil {
@@ -291,7 +323,7 @@ func (c *client) together(n int64) error {
 	if err := c.spy.Conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return err
 	}
-	if err := c.spy.release(0); err != nil {
+	if err := c.spy.release(nil); err != nil {
 		return err
 	}
 	c.readToEnd()
@@ -345,7 +377,7 @@ func (c *client) truncate(n int64, cut int) error {
 		if _, err := c.tls.Write(make([]byte, 1000)); err != nil {
 			return err
 		}
-		if err := c.spy.release(cut); err != nil {
+		if err := c.spy.release(func(b []byte) []byte { return b[:len(b)-cut] }); err != nil {
 			return err
 		}
 	}
@@ -375,4 +407,48 @@ func (c *client) abandon(n, read int64) error {
 	}
 	c.end = "abandoned"
 	return c.spy.Conn.Close()
+}
+
+// trailing returns the bytes to send after close_notify, or nil.
+func (c *client) trailing(kind string) ([]byte, error) {
+	switch kind {
+	case "":
+		return nil, nil
+	case "garbage":
+		bytes := make([]byte, 1000)
+		rand.Read(bytes)
+		return bytes, nil
+	case "record":
+		return c.spy.lastWrite(), nil
+	default:
+		return nil, fmt.Errorf("unknown trail %q", kind)
+	}
+}
+
+// corrupt: send n bytes, then one more record of 1000 bytes, not counted as
+// sent, with its last byte (the authentication tag) flipped ("tag"), its
+// length over the limit ("length") or an unknown content type ("type"); then
+// read until the server's alert.
+func (c *client) corrupt(n int64, kind string) error {
+	edits := map[string]func([]byte) []byte{
+		"tag":    func(b []byte) []byte { b[len(b)-1] ^= 1; return b },
+		"length": func(b []byte) []byte { b[3], b[4] = 0x48, 0x01; return b },
+		"type":   func(b []byte) []byte { b[0] = 0x99; return b },
+	}
+	edit, ok := edits[kind]
+	if !ok {
+		return fmt.Errorf("unknown corruption %q", kind)
+	}
+	if err := c.write(n); err != nil {
+		return err
+	}
+	c.spy.hold = true
+	if _, err := c.tls.Write(make([]byte, 1000)); err != nil {
+		return err
+	}
+	if err := c.spy.release(edit); err != nil {
+		return err
+	}
+	c.readToEnd()
+	return nil
 }

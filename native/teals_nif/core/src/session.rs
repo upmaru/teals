@@ -27,11 +27,13 @@ pub struct Fed {
     pub ciphertext: Vec<u8>,
 }
 
-/// A failure that ends the connection. `ciphertext` holds the alert to send,
-/// if rustls produced one.
+/// A failure that ends the connection. `plaintext` holds the data of the
+/// records before the one that failed, from this call; `ciphertext` holds the
+/// alert to send, if rustls produced one.
 #[derive(Debug, PartialEq)]
 pub struct Failed {
     pub reason: Reason,
+    pub plaintext: Vec<u8>,
     pub ciphertext: Vec<u8>,
 }
 
@@ -88,28 +90,31 @@ impl Session {
     }
 
     /// Processes ciphertext from the peer. Input after the peer's
-    /// `close_notify` is discarded.
+    /// `close_notify` is discarded. On failure, the data of the records before
+    /// the one that failed is returned with the alert.
     pub fn feed(&mut self, mut input: &[u8]) -> Result<Fed, Failed> {
         if self.failed {
-            return Err(self.fail(Reason::Closed, Vec::new()));
+            return Err(self.fail(Reason::Closed, Fed::default()));
         }
         let mut fed = Fed::default();
         while !input.is_empty() && !self.read_closed {
             match self.tls.read_tls(&mut input) {
                 // rustls reads nothing only after `close_notify`, which ends
                 // the loop first; never drop input silently.
-                Ok(0) => {
-                    return Err(self.fail_tls("input not consumed".into(), fed.ciphertext));
-                }
+                Ok(0) => return Err(self.fail_tls("input not consumed".into(), fed)),
                 Ok(_) => {}
-                Err(e) => return Err(self.fail_tls(e.to_string(), fed.ciphertext)),
+                Err(e) => return Err(self.fail_tls(e.to_string(), fed)),
             }
             match self.tls.process_new_packets() {
                 Ok(io) => self.read_closed |= io.peer_has_closed(),
-                Err(e) => return Err(self.fail_tls(e.to_string(), fed.ciphertext)),
+                Err(e) => {
+                    // rustls keeps what it decrypted before the bad record.
+                    let _ = self.read_plaintext(&mut fed.plaintext);
+                    return Err(self.fail_tls(e.to_string(), fed));
+                }
             }
             if let Err(e) = self.read_plaintext(&mut fed.plaintext) {
-                return Err(self.fail_tls(e, fed.ciphertext));
+                return Err(self.fail_tls(e, fed));
             }
             self.drain(&mut fed.ciphertext);
         }
@@ -198,15 +203,19 @@ impl Session {
         }
     }
 
-    fn fail_tls(&mut self, message: String, mut ciphertext: Vec<u8>) -> Failed {
+    fn fail_tls(&mut self, message: String, mut fed: Fed) -> Failed {
         // rustls queues the alert for a failure it detected.
-        self.drain(&mut ciphertext);
-        self.fail(Reason::Tls(message), ciphertext)
+        self.drain(&mut fed.ciphertext);
+        self.fail(Reason::Tls(message), fed)
     }
 
-    fn fail(&mut self, reason: Reason, ciphertext: Vec<u8>) -> Failed {
+    fn fail(&mut self, reason: Reason, fed: Fed) -> Failed {
         self.failed = true;
-        Failed { reason, ciphertext }
+        Failed {
+            reason,
+            plaintext: fed.plaintext,
+            ciphertext: fed.ciphertext,
+        }
     }
 }
 
@@ -543,7 +552,47 @@ mod tests {
         record[last] ^= 0x01;
         let failed = server.feed(&record).unwrap_err();
         assert!(matches!(failed.reason, Reason::Tls(_)), "{failed:?}");
+        assert!(failed.plaintext.is_empty());
         assert!(!failed.ciphertext.is_empty());
+    }
+
+    // The records before a bad one in the same input are delivered with the
+    // failure, as at the end of a truncated stream.
+    #[test]
+    fn records_before_a_corrupted_one_are_returned_with_the_failure() {
+        for split in [1, 7, MAX_INPUT] {
+            let mut server = server(Verify::None, None, &[]);
+            let mut client = client(false, &[]);
+            handshake(&mut client, &mut server);
+            let mut input = Vec::new();
+            for word in [&b"one"[..], b"two", b"three"] {
+                client.writer().write_all(word).unwrap();
+                input.extend(outgoing(&mut client));
+            }
+            client.writer().write_all(b"bad").unwrap();
+            let mut bad = outgoing(&mut client);
+            let last = bad.len() - 1;
+            bad[last] ^= 0x01;
+            input.extend(bad);
+
+            let mut plain = Vec::new();
+            let mut failed = None;
+            for chunk in input.chunks(split) {
+                match server.feed(chunk) {
+                    Ok(fed) => plain.extend(fed.plaintext),
+                    Err(f) => {
+                        failed = Some(f);
+                        break;
+                    }
+                }
+            }
+            let failed = failed.expect("the bad record fails");
+            assert!(matches!(failed.reason, Reason::Tls(_)), "{failed:?}");
+            assert!(!failed.ciphertext.is_empty(), "an alert to send");
+            plain.extend(failed.plaintext);
+            assert_eq!(plain, b"onetwothree", "split {split}");
+            assert_drained(&mut server);
+        }
     }
 
     #[test]
@@ -691,6 +740,54 @@ mod tests {
             server.feed(&outgoing(&mut client)).unwrap().plaintext,
             b"again"
         );
+    }
+
+    // The peer asks for a key update, then sends close_notify: after read EOF
+    // our reply carries the update, and the peer, half-closed, reads it.
+    #[test]
+    fn key_update_before_the_peer_close_notify_is_answered_after_it() {
+        let mut server = server(Verify::None, None, &[]);
+        let mut client = client(false, &[]);
+        handshake(&mut client, &mut server);
+
+        client.refresh_traffic_keys().unwrap();
+        client.writer().write_all(b"request").unwrap();
+        client.send_close_notify();
+        let fed = server.feed(&outgoing(&mut client)).unwrap();
+        assert_eq!(fed.plaintext, b"request");
+        assert!(fed.ciphertext.is_empty(), "the answer waits for a record");
+        assert_eq!(server.state(), ReadState::ReadClosed);
+        assert_drained(&mut server);
+
+        let mut reply = server.encrypt(b"reply").unwrap();
+        reply.extend(server.close_write());
+        assert_drained(&mut server);
+        assert_eq!(incoming(&mut client, &reply), (b"reply".to_vec(), true));
+    }
+
+    // The peer's key update request is still unanswered when we send
+    // close_notify: the peer reads a clean close_notify.
+    #[test]
+    fn close_notify_after_an_unanswered_key_update() {
+        let mut server = server(Verify::None, None, &[]);
+        let mut client = client(false, &[]);
+        handshake(&mut client, &mut server);
+
+        client.refresh_traffic_keys().unwrap();
+        client.writer().write_all(b"rekeyed").unwrap();
+        assert_eq!(
+            server.feed(&outgoing(&mut client)).unwrap().plaintext,
+            b"rekeyed"
+        );
+        let notify = server.close_write();
+        assert_drained(&mut server);
+        assert_eq!(incoming(&mut client, &notify), (Vec::new(), true));
+
+        // The peer goes on with its new keys.
+        client.writer().write_all(b"more").unwrap();
+        let fed = server.feed(&outgoing(&mut client)).unwrap();
+        assert_eq!(fed.plaintext, b"more");
+        assert!(fed.ciphertext.is_empty(), "nothing after close_notify");
     }
 
     #[test]

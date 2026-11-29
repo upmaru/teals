@@ -25,8 +25,9 @@ defmodule Teals.Native do
   # order of the ciphertext. Inputs over 64 KiB raise `badarg`.
   #
   # feed/2 and feed_handshake/2 return {:ok, plaintext, ciphertext, state} or
-  # {:error, reason, ciphertext}, with state :handshaking, :open or
-  # :read_closed. feed_handshake/2 runs on a dirty CPU scheduler; feed/2
+  # {:error, reason, plaintext, ciphertext}, with state :handshaking, :open or
+  # :read_closed; on error the plaintext is that of the records before the one
+  # that failed. feed_handshake/2 runs on a dirty CPU scheduler; feed/2
   # raises `badarg` while the handshake is in progress.
   def connection_new(_config), do: err()
   def feed_handshake(_conn, _ciphertext), do: err()

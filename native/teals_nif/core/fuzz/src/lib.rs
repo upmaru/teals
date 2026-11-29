@@ -140,7 +140,11 @@ impl Driver {
                 if self.failed || self.write_closed {
                     assert!(failed.ciphertext.is_empty(), "output after close_notify");
                 }
+                if self.failed {
+                    assert!(failed.plaintext.is_empty(), "plaintext after failure");
+                }
                 self.failed = true;
+                self.plaintext.extend_from_slice(&failed.plaintext);
                 failed.ciphertext
             }
         }

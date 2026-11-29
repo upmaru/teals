@@ -108,6 +108,7 @@ fn feed_term<'a>(
         Err(failed) => (
             atoms::error(),
             encode_reason(env, &failed.reason),
+            binary(env, &failed.plaintext),
             binary(env, &failed.ciphertext),
         )
             .encode(env),
@@ -126,8 +127,9 @@ fn feed_handshake<'a>(
 }
 
 /// Returns `{:ok, plaintext, ciphertext, state}` or
-/// `{:error, reason, ciphertext}`; raises `badarg` during the handshake or for
-/// input over 64 KiB.
+/// `{:error, reason, plaintext, ciphertext}`, where the plaintext is that of the
+/// records before the one that failed; raises `badarg` during the handshake or
+/// for input over 64 KiB.
 #[rustler::nif]
 fn feed<'a>(
     env: Env<'a>,
