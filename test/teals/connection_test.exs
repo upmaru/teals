@@ -873,6 +873,20 @@ defmodule Teals.ConnectionTest do
       assert Teals.recv(socket, 0, 1000) == {:error, :closed}
     end
 
+    test "a recv with timeout 0 also closes on the peer's close_notify", ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.setopts(socket, half_close: false) == :ok
+      :ok = :ssl.send(tls, "last")
+      closer = Task.async(fn -> :ssl.close(tls) end)
+
+      # Both arrive while nothing reads; the polling recv reads them.
+      Process.sleep(200)
+      assert Teals.recv(socket, 10, 0) == {:ok, "last"}
+      assert Teals.recv(socket, 0, 0) == {:error, :closed}
+      assert Task.yield(closer, 2000) == {:ok, :ok}
+      assert Teals.send(socket, "late") == {:error, :closed}
+    end
+
     test "an active owner gets the data, then :teals_closed", ctx do
       {socket, tls} = open(ctx)
       assert Teals.setopts(socket, half_close: false, active: true) == :ok

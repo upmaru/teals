@@ -423,7 +423,7 @@ defmodule Teals.Connection do
 
       :wait ->
         case read_now(state) do
-          {:ok, state} -> poll(state)
+          {:ok, state} -> poll(end_without_half_close(state))
           :empty -> {:reply, {:error, :timeout}, %{state | recv: nil}}
           {:error, reason, state} -> fail(state, reason)
         end
