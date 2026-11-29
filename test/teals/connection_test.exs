@@ -444,12 +444,27 @@ defmodule Teals.ConnectionTest do
     test "after shutdown(:write) the TCP write side ends, and the peer's close_notify closes",
          ctx do
       {socket, tls} = open(ctx)
-      assert Teals.shutdown(socket, :write) == :ok
 
-      # The client receives close_notify, answers with its own and is left
-      # with the TCP socket, which then reads EOF.
-      assert {:ok, tcp} = :ssl.close(tls, {self(), 5000})
-      assert :gen_tcp.recv(tcp, 0, 5000) == {:error, :closed}
+      # OTP's client sometimes answers a close_notify that reaches it before
+      # its own close with a bare FIN (on Linux, every time here), so it sends
+      # its close_notify first, to wait in the kernel while the server is
+      # passive. It then receives ours and is left with the TCP socket, which
+      # reads EOF. Only the socket's owner may downgrade it.
+      client =
+        Task.async(fn ->
+          receive do: (:go -> :ok)
+
+          with {:ok, tcp} <- :ssl.close(tls, {self(), 5000}),
+               do: {:ok, :gen_tcp.recv(tcp, 0, 5000)}
+        end)
+
+      :ok = :ssl.controlling_process(tls, client.pid)
+      send(client.pid, :go)
+      Process.sleep(100)
+
+      # The server shuts down writing, then reads the peer's close_notify.
+      assert Teals.shutdown(socket, :write) == :ok
+      assert Task.await(client, 10_000) == {:ok, {:error, :closed}}
       assert Teals.recv(socket, 0, 5000) == {:error, :closed}
     end
 
