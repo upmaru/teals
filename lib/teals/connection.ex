@@ -165,6 +165,12 @@ defmodule Teals.Connection do
     {:noreply, pump(%{state | sends: sends, write: :closing})}
   end
 
+  # A later caller waits too, until close_notify is queued.
+  def handle_call({:shutdown, :write}, from, %{write: :closing} = state) do
+    sends = :queue.in({:shutdown, from}, state.sends)
+    {:noreply, pump(%{state | sends: sends})}
+  end
+
   def handle_call({:shutdown, :write}, _from, %{write: {:error, _}} = state),
     do: {:reply, {:error, :closed}, state}
 
@@ -434,9 +440,11 @@ defmodule Teals.Connection do
       {:empty, _} ->
         state
 
+      # close_notify goes once; a later shutdown is answered after it.
       {{:value, {:shutdown, from}}, sends} ->
         GenServer.reply(from, :ok)
-        pump(shut_write(%{state | sends: sends}))
+        state = %{state | sends: sends}
+        pump(if state.write == :closed, do: state, else: shut_write(state))
 
       {{:value, {from, data, timer}}, sends} ->
         cancel_send_timer(timer)

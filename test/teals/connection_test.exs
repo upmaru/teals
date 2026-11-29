@@ -539,6 +539,27 @@ defmodule Teals.ConnectionTest do
       assert Teals.shutdown(socket, :write) == :ok
     end
 
+    test "a second shutdown(:write) also waits until close_notify is queued", ctx do
+      {socket, tls} = open(ctx)
+      down = :crypto.strong_rand_bytes(4 * 1024 * 1024)
+      sender = Task.async(fn -> Teals.send(socket, down) end)
+      Process.sleep(100)
+      first = Task.async(fn -> Teals.shutdown(socket, :write) end)
+      Process.sleep(100)
+      second = Task.async(fn -> Teals.shutdown(socket, :write) end)
+      assert Task.yield(second, 200) == nil
+
+      client =
+        Task.async(fn ->
+          data = ssl_recv_all(tls, byte_size(down))
+          {data, :ssl.recv(tls, 0, 5000)}
+        end)
+
+      assert Enum.map([sender, first, second], &Task.await/1) == [:ok, :ok, :ok]
+      # One close_notify, after the data.
+      assert Task.await(client, 10_000) == {down, {:error, :closed}}
+    end
+
     test "after shutdown(:write) the TCP write side ends, and the peer's close_notify closes",
          ctx do
       {socket, tls} = open(ctx)
