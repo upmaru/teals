@@ -20,10 +20,11 @@ tasks truthful, and distinguish prototype or gate evidence from tests of this
 library. This repository is public: keep local paths, private hostnames and
 private project details out of its files.
 
-Use the pinned tools: `mise trust && mise install` for Erlang, Elixir and
-OpenSpec; rustup reads `rust-toolchain.toml`. `mise run setup` fetches
+Use the pinned tools: `mise trust && mise install` for Erlang, Elixir, Go
+and OpenSpec; rustup reads `rust-toolchain.toml`. `mise run setup` fetches
 dependencies and `mise run check` is the canonical check (formatting, compile
-with warnings as errors, Credo, `cargo fmt` and `clippy`, tests, OpenSpec).
+with warnings as errors, Credo, `cargo fmt` and `clippy`, `gofmt` and `go vet`
+for the Go test client, tests, OpenSpec).
 Do not commit ignored `_build`, `deps`, `native/teals_nif/target` or
 `priv/native` outputs.
 

@@ -17,8 +17,9 @@ requirements and tasks are in
 
 ## Development
 
-Tools are pinned with [mise](https://mise.jdx.dev) (Erlang, Elixir, Node for
-OpenSpec) and `rust-toolchain.toml` (Rust, through rustup).
+Tools are pinned with [mise](https://mise.jdx.dev) (Erlang, Elixir, Go for the
+interoperability tests' client, Node for OpenSpec) and `rust-toolchain.toml`
+(Rust, through rustup).
 
 ```bash
 mise trust && mise install
@@ -28,6 +29,8 @@ mise run check
 
 Developing this library builds the NIF from source. Building fetches the
 locked Rust crates from crates.io unless they are already in your Cargo cache.
+The tests also build a Go TLS client from `test/go_client`, which uses only
+Go's standard library; `mix test --exclude go` skips its cases.
 
 ## License
 
