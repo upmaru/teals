@@ -60,6 +60,9 @@ defmodule Teals.Connection do
     write: :open,
     send_timeout: :infinity,
     send_timeout_close: false,
+    # With false, the peer's close_notify ends the connection: it is reported
+    # as closed and the write side closes after the sends already waiting.
+    half_close: true,
     # false, true, :once or the messages left before passive.
     active: false,
     # Whether the end of reading, other than read EOF, was reported to an
@@ -162,7 +165,7 @@ defmodule Teals.Connection do
     do: {:reply, {:error, :closed}, state}
 
   def handle_call({:send, _data}, _from, %{write: write} = state) when write != :open,
-    do: {:reply, {:error, :write_closed}, state}
+    do: {:reply, {:error, write_error(state)}, state}
 
   def handle_call({:send, <<>>}, _from, state), do: {:reply, :ok, state}
 
@@ -196,10 +199,10 @@ defmodule Teals.Connection do
   def handle_call({:setopts, opts}, _from, state) do
     case Enum.reduce_while(opts, {:ok, state}, &setopt/2) do
       {:ok, %{active: n} = state} when is_integer(n) and n <= 0 ->
-        {:reply, :ok, serve(passive(state))}
+        {:reply, :ok, serve(passive(end_without_half_close(state)))}
 
       {:ok, state} ->
-        {:reply, :ok, serve(state)}
+        {:reply, :ok, serve(end_without_half_close(state))}
 
       :error ->
         {:reply, {:error, :einval}, state}
@@ -255,7 +258,7 @@ defmodule Teals.Connection do
 
   def handle_info({:tcp, tcp, data}, %{tcp: tcp} = state) do
     case feed(%{state | armed: false}, data) do
-      {:ok, state} -> {:noreply, progress(state)}
+      {:ok, state} -> {:noreply, progress(end_without_half_close(state))}
       {:error, reason, state} -> fail(state, reason)
     end
   end
@@ -420,9 +423,23 @@ defmodule Teals.Connection do
     do: {:reply, {:ok, buffer}, %{state | buffer: <<>>}}
 
   defp read_error(%{read: {:error, reason}}), do: reason
-  # Both directions have ended.
+  # Both directions have ended (without half-close, the peer's close_notify
+  # has closed writing too).
   defp read_error(%{read: :read_closed, write: write}) when write != :open, do: :closed
   defp read_error(%{read: read}), do: read
+
+  # Without half-close, the peer's close_notify, whenever it came, closes the
+  # write side after the sends already waiting, as shutdown(:write) does.
+  defp end_without_half_close(%{half_close: false, read: :read_closed, write: :open} = state) do
+    sends = :queue.in({:shutdown, nil}, state.sends)
+    pump(%{state | sends: sends, write: :closing})
+  end
+
+  defp end_without_half_close(state), do: state
+
+  # Why a send is refused once writing has ended.
+  defp write_error(%{half_close: false, read: :read_closed}), do: :closed
+  defp write_error(_state), do: :write_closed
 
   # shutdown(:read): reading stops, input already read is dropped, and recv
   # reports :closed. TCP's own read side stays open: shutting it down makes
@@ -508,7 +525,7 @@ defmodule Teals.Connection do
         state
 
       {{:value, {:shutdown, from}}, sends} ->
-        GenServer.reply(from, :ok)
+        if from, do: GenServer.reply(from, :ok)
         pump(shut_write(%{state | sends: sends}))
 
       {{:value, {from, data, timer}}, sends} ->
@@ -565,6 +582,9 @@ defmodule Teals.Connection do
   defp reply_sends(state, reply) do
     for send <- :queue.to_list(state.sends) do
       case send do
+        {:shutdown, nil} ->
+          :ok
+
         {:shutdown, from} ->
           GenServer.reply(from, reply)
 
@@ -623,6 +643,9 @@ defmodule Teals.Connection do
 
   defp setopt({:send_timeout_close, close}, {:ok, state}) when is_boolean(close),
     do: {:cont, {:ok, %{state | send_timeout_close: close}}}
+
+  defp setopt({:half_close, half_close}, {:ok, state}) when is_boolean(half_close),
+    do: {:cont, {:ok, %{state | half_close: half_close}}}
 
   defp setopt(_opt, _acc), do: {:halt, :error}
 

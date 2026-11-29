@@ -704,6 +704,100 @@ defmodule Teals.ConnectionTest do
     end
   end
 
+  describe "half_close: false" do
+    test "the peer's close_notify closes after the data, and close_notify goes back", ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.setopts(socket, half_close: false) == :ok
+      :ok = :ssl.send(tls, "last")
+      # OTP's close waits about 5 s for a close_notify in reply.
+      closer = Task.async(fn -> :ssl.close(tls) end)
+
+      assert Teals.recv(socket, 10, 5000) == {:ok, "last"}
+      assert Teals.recv(socket, 0, 5000) == {:error, :closed}
+      assert Task.yield(closer, 2000) == {:ok, :ok}
+      assert Teals.send(socket, "late") == {:error, :closed}
+      assert Teals.shutdown(socket, :write) == :ok
+      assert Teals.recv(socket, 0, 1000) == {:error, :closed}
+    end
+
+    test "an active owner gets the data, then :teals_closed", ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.setopts(socket, half_close: false, active: true) == :ok
+      :ok = :ssl.send(tls, "data")
+      closer = Task.async(fn -> :ssl.close(tls) end)
+
+      assert_receive {:teals, ^socket, "data"}, 5000
+      assert_receive {:teals_closed, ^socket}, 5000
+      assert Task.yield(closer, 2000) == {:ok, :ok}
+      refute_received {:teals_read_closed, ^socket}
+    end
+
+    test "close_notify waits behind the sends already waiting", ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.setopts(socket, half_close: false, active: true) == :ok
+      size = 8 * 1024 * 1024
+
+      # The peer reads nothing, so the send waits.
+      sender = Task.async(fn -> Teals.send(socket, :crypto.strong_rand_bytes(size)) end)
+      assert Task.yield(sender, 200) == nil
+
+      # OTP's downgrade sends close_notify and keeps TCP open while it waits
+      # for ours. (It reads no data meanwhile, so whether the client gets the
+      # rest before close_notify is left to the Go cases of 5.1.) Only the
+      # socket's owner may downgrade it.
+      closer =
+        Task.async(fn ->
+          receive do: (:go -> :ok)
+          :ssl.close(tls, {self(), 10_000})
+        end)
+
+      :ok = :ssl.controlling_process(tls, closer.pid)
+      send(closer.pid, :go)
+      assert_receive {:teals_closed, ^socket}, 5000
+
+      # The waiting send is kept, with close_notify queued behind it; a new
+      # one is refused.
+      assert Teals.send(socket, "late") == {:error, :closed}
+      assert Task.yield(sender, 200) == nil
+      state = :sys.get_state(socket.pid)
+      assert state.write == :closing
+      assert [{_from, _rest, _timer}, {:shutdown, nil}] = :queue.to_list(state.sends)
+
+      assert Teals.close(socket) == :ok
+      assert Task.await(sender) == {:error, :closed}
+      Task.shutdown(closer, :brutal_kill)
+    end
+
+    test "set after read EOF, the next arm reports the connection closed", ctx do
+      {socket, tls} = open(ctx)
+      closer = Task.async(fn -> :ssl.close(tls) end)
+      assert Teals.setopts(socket, active: :once) == :ok
+      assert_receive {:teals_read_closed, ^socket}, 5000
+      assert Teals.send(socket, "still open") == :ok
+
+      assert Teals.setopts(socket, half_close: false, active: :once) == :ok
+      assert_receive {:teals_closed, ^socket}, 1000
+      assert Teals.send(socket, "late") == {:error, :closed}
+      assert Task.yield(closer, 2000) == {:ok, :ok}
+    end
+
+    test "set after read EOF, the next recv reports the connection closed", ctx do
+      {socket, tls} = open(ctx)
+      closer = Task.async(fn -> :ssl.close(tls) end)
+      assert Teals.recv(socket, 0, 5000) == {:error, :read_closed}
+
+      assert Teals.setopts(socket, half_close: false) == :ok
+      assert Teals.recv(socket, 0, 1000) == {:error, :closed}
+      assert Task.yield(closer, 2000) == {:ok, :ok}
+    end
+
+    test "is a boolean", ctx do
+      {socket, _tls} = open(ctx)
+      assert Teals.setopts(socket, half_close: :maybe) == {:error, :einval}
+      assert :sys.get_state(socket.pid).half_close == true
+    end
+  end
+
   # A handshaken socket owned by a spawned process, which runs the functions
   # it is sent.
   defp open_owned(ctx, server_opts \\ []) do

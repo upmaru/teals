@@ -7,7 +7,9 @@ defmodule Teals do
   `add-half-close-tls-server`. So far it provides `config/1`, `handshake/3`
   on an accepted TCP socket, passive `recv/3` and active mode, `send/2` from
   any process, half-close with `shutdown/2`, `controlling_process/2` and
-  bounded `close/1`; the Ranch transport and the Cowboy stream handler follow.
+  bounded `close/1`, and `half_close: false` for sockets that should end on
+  the peer's `close_notify`; the Ranch transport and the Cowboy stream
+  handler follow.
 
   ## Connections
 
@@ -279,6 +281,13 @@ defmodule Teals do
       to sends that start afterwards.
     * `send_timeout_close` - whether such a timeout closes the connection.
       Default `false`.
+    * `half_close` - `true` (the default) keeps writing open after the
+      peer's `close_notify`. With `false` the peer's `close_notify` ends the
+      connection, as on OTP's `:ssl`: after the data before it, the owner
+      gets `{:teals_closed, socket}` or `{:error, :closed}`, `close_notify`
+      goes back after the sends already waiting, and later sends return
+      `{:error, :closed}`. Set after read EOF, it takes effect at once: the
+      next arm or `recv/3` reports the connection closed.
 
   Any other option, or an invalid value, returns `{:error, :einval}` and sets
   nothing.
