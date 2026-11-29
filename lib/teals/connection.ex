@@ -7,9 +7,10 @@ defmodule Teals.Connection do
   #
   # TCP is read only during the handshake, while a passive recv waits and
   # while the owner is in active mode, one `active: :once` read at a time, and
-  # fed to the NIF in chunks of at most 64 KiB. Plaintext that arrives beyond
-  # what a recv asked for, or while the owner is passive, stays in the buffer.
-  # An active owner gets it in messages of at most 64 KiB, then the end of
+  # fed to the NIF in chunks of at most 64 KiB; a recv with timeout 0 reads
+  # what has already arrived instead. Plaintext that arrives beyond what a
+  # recv asked for, or while the owner is passive, stays in the buffer. An
+  # active owner gets it in messages of at most 64 KiB, then the end of
   # reading.
   #
   # A send takes the caller's whole binary. Sends are served in arrival order,
@@ -152,7 +153,7 @@ defmodule Teals.Connection do
         {:reply, reply, state}
 
       :wait when timeout == 0 ->
-        {:reply, {:error, :timeout}, state}
+        poll(%{state | recv: {from, length, {make_ref(), nil}}})
 
       :wait ->
         ref = make_ref()
@@ -170,7 +171,7 @@ defmodule Teals.Connection do
   def handle_call({:send, <<>>}, _from, state), do: {:reply, :ok, state}
 
   def handle_call({:send, data}, from, state) do
-    sends = :queue.in({from, data, send_timer(state)}, state.sends)
+    sends = :queue.in({from, data, send_timer(state.send_timeout)}, state.sends)
     {:noreply, pump(%{state | sends: sends})}
   end
 
@@ -185,6 +186,12 @@ defmodule Teals.Connection do
   def handle_call({:shutdown, :write}, from, %{write: :open} = state) do
     sends = :queue.in({:shutdown, from}, state.sends)
     {:noreply, pump(%{state | sends: sends, write: :closing})}
+  end
+
+  # A later caller waits too, until close_notify is queued.
+  def handle_call({:shutdown, :write}, from, %{write: :closing} = state) do
+    sends = :queue.in({:shutdown, from}, state.sends)
+    {:noreply, pump(%{state | sends: sends})}
   end
 
   def handle_call({:shutdown, :write}, _from, %{write: {:error, _}} = state),
@@ -283,9 +290,11 @@ defmodule Teals.Connection do
 
   def handle_info(:handshake_timeout, %{phase: :handshaking} = state), do: fail(state, :timeout)
 
+  # Nothing waits any more, so reading stops; a delivery already on its way
+  # is kept for the next recv.
   def handle_info({:recv_timeout, ref}, %{recv: {from, _, {ref, _}}} = state) do
     GenServer.reply(from, {:error, :timeout})
-    {:noreply, %{state | recv: nil}}
+    {:noreply, disarm(%{state | recv: nil})}
   end
 
   def handle_info({:send_timeout, token}, state) do
@@ -391,15 +400,43 @@ defmodule Teals.Connection do
   # A waiting recv first, else an active owner.
   defp serve(%{recv: nil} = state), do: deliver(state)
 
+  # Another process may have made the socket active while the recv waited:
+  # once the recv is answered, the owner gets the rest as messages.
   defp serve(%{recv: {from, length, {_ref, timer}}} = state) do
     case take(state, length) do
       {:reply, reply, state} ->
         cancel(timer)
         GenServer.reply(from, reply)
-        %{state | recv: nil}
+        deliver(%{state | recv: nil})
 
       :wait ->
         arm(state)
+    end
+  end
+
+  # A recv with timeout 0 reads, as :gen_tcp.recv/3 does, what has already
+  # arrived, until it can answer; when nothing more has arrived it times out.
+  defp poll(%{recv: {_from, length, _timer}} = state) do
+    case take(state, length) do
+      {:reply, reply, state} ->
+        {:reply, reply, %{state | recv: nil}}
+
+      :wait ->
+        case read_now(state) do
+          {:ok, state} -> poll(end_without_half_close(state))
+          :empty -> {:reply, {:error, :timeout}, %{state | recv: nil}}
+          {:error, reason, state} -> fail(state, reason)
+        end
+    end
+  end
+
+  # Called only while reading is open and no `active: :once` read is pending.
+  defp read_now(state) do
+    case :gen_tcp.recv(state.tcp, 0, 0) do
+      {:ok, data} -> feed(state, data)
+      {:error, :timeout} -> :empty
+      {:error, :closed} -> {:ok, %{state | read: :truncated}}
+      {:error, reason} -> {:ok, %{state | read: {:error, reason}}}
     end
   end
 
@@ -506,6 +543,13 @@ defmodule Teals.Connection do
     end
   end
 
+  defp disarm(%{armed: false} = state), do: state
+
+  defp disarm(state) do
+    :inet.setopts(state.tcp, active: false)
+    %{state | armed: false}
+  end
+
   ## Writing and closing
 
   defp write(state, <<>>), do: state
@@ -524,9 +568,11 @@ defmodule Teals.Connection do
       {:empty, _} ->
         state
 
+      # close_notify goes once; a later shutdown is answered after it.
       {{:value, {:shutdown, from}}, sends} ->
         if from, do: GenServer.reply(from, :ok)
-        pump(shut_write(%{state | sends: sends}))
+        state = %{state | sends: sends}
+        pump(if state.write == :closed, do: state, else: shut_write(state))
 
       {{:value, {from, data, timer}}, sends} ->
         cancel_send_timer(timer)
@@ -538,7 +584,7 @@ defmodule Teals.Connection do
             pump(%{write(state, ciphertext) | sends: sends})
 
           {:ok, ciphertext} ->
-            sends = :queue.in_r({from, rest, send_timer(state)}, sends)
+            sends = :queue.in_r({from, rest, restart_send_timer(timer)}, sends)
             pump(%{write(state, ciphertext) | sends: sends})
 
           {:error, reason} ->
@@ -555,17 +601,21 @@ defmodule Teals.Connection do
 
   defp split(data), do: {data, <<>>}
 
-  # A timer carries its own token, so a cancelled timer's message, already
-  # delivered, never times out the send that restarted it.
-  defp send_timer(%{send_timeout: :infinity}), do: nil
+  # A send keeps the send_timeout it started with. A timer carries its own
+  # token, so a cancelled timer's message, already delivered, never times out
+  # the send that restarted it.
+  defp send_timer(:infinity), do: nil
 
-  defp send_timer(state) do
+  defp send_timer(timeout) do
     token = make_ref()
-    {token, Process.send_after(self(), {:send_timeout, token}, state.send_timeout)}
+    {timeout, token, Process.send_after(self(), {:send_timeout, token}, timeout)}
   end
 
+  defp restart_send_timer(nil), do: nil
+  defp restart_send_timer({timeout, _token, _timer}), do: send_timer(timeout)
+
   defp cancel_send_timer(nil), do: :ok
-  defp cancel_send_timer({_token, timer}), do: cancel(timer)
+  defp cancel_send_timer({_timeout, _token, timer}), do: cancel(timer)
 
   defp take_send(sends, token) do
     {before, rest} = Enum.split_while(:queue.to_list(sends), &(not timed_out?(&1, token)))
@@ -576,7 +626,7 @@ defmodule Teals.Connection do
     end
   end
 
-  defp timed_out?({_from, _data, {token, _timer}}, token), do: true
+  defp timed_out?({_from, _data, {_timeout, token, _timer}}, token), do: true
   defp timed_out?(_send, _token), do: false
 
   defp reply_sends(state, reply) do
