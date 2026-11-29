@@ -5,10 +5,12 @@ defmodule Teals.Connection do
   # (Teals.Writer) does the blocking sends, so this process never blocks on
   # the socket.
   #
-  # TCP is read only during the handshake and while a passive recv waits, one
-  # `active: :once` read at a time, and fed to the NIF in chunks of at most
-  # 64 KiB. Plaintext that arrives beyond what a recv asked for stays in the
-  # buffer for the next one.
+  # TCP is read only during the handshake, while a passive recv waits and
+  # while the owner is in active mode, one `active: :once` read at a time, and
+  # fed to the NIF in chunks of at most 64 KiB. Plaintext that arrives beyond
+  # what a recv asked for, or while the owner is passive, stays in the buffer.
+  # An active owner gets it in messages of at most 64 KiB, then the end of
+  # reading.
   #
   # A send takes the caller's whole binary. Sends are served in arrival order,
   # each encrypted in 64 KiB chunks while the writer holds less than 512 KiB
@@ -26,6 +28,8 @@ defmodule Teals.Connection do
 
   defstruct [
     :owner,
+    # The owner's monitor.
+    :monitor,
     :config,
     :tcp,
     :conn,
@@ -55,7 +59,17 @@ defmodule Teals.Connection do
     # failed.
     write: :open,
     send_timeout: :infinity,
-    send_timeout_close: false
+    send_timeout_close: false,
+    # false, true, :once or the messages left before passive.
+    active: false,
+    # Whether the end of reading, other than read EOF, was reported to an
+    # active owner; it is reported once.
+    reported: false,
+    # {old owner, its monitor} while controlling_process moves the old
+    # owner's messages; nothing is sent to the owner meanwhile but what is
+    # held, newest first.
+    holding: nil,
+    held: []
   ]
 
   ## API, called through Teals
@@ -67,6 +81,8 @@ defmodule Teals.Connection do
   def recv(pid, length, timeout), do: call(pid, {:recv, length, timeout})
   def send_data(pid, data), do: call(pid, {:send, data})
   def setopts(pid, opts), do: call(pid, {:setopts, opts})
+  def controlling_process(pid, owner), do: call(pid, {:controlling_process, owner})
+  def release(pid, messages), do: call(pid, {:release, messages})
   def shutdown(pid, how), do: call(pid, {:shutdown, how})
   def close(pid), do: call(pid, :close)
   def peercert(pid), do: call(pid, :peercert)
@@ -85,8 +101,7 @@ defmodule Teals.Connection do
   def init({owner, config}) do
     # The writer is linked; its exit arrives as a message.
     Process.flag(:trap_exit, true)
-    Process.monitor(owner)
-    {:ok, %__MODULE__{owner: owner, config: config}}
+    {:ok, %__MODULE__{owner: owner, monitor: Process.monitor(owner), config: config}}
   end
 
   @impl true
@@ -117,6 +132,11 @@ defmodule Teals.Connection do
   def handle_call({:recv, _length, _timeout}, {pid, _}, %{owner: owner} = state)
       when pid != owner do
     {:reply, {:error, :not_owner}, state}
+  end
+
+  def handle_call({:recv, _length, _timeout}, _from, %{active: active} = state)
+      when active != false do
+    {:reply, {:error, :einval}, state}
   end
 
   def handle_call({:recv, _length, _timeout}, _from, %{recv: {_, _, _}} = state) do
@@ -169,21 +189,54 @@ defmodule Teals.Connection do
 
   def handle_call({:shutdown, :write}, _from, state), do: {:reply, :ok, state}
 
-  # Accepts nothing more, gives the writer until close_timeout to send what is
-  # queued and close_notify, then closes the socket.
-  def handle_call(:close, _from, state) do
-    state = reply_waiting(state, {:error, :closed})
-    state = if state.write in [:open, :closing], do: shut_write(state), else: state
-    state = flush(state, now() + state.config.close_timeout)
-    {:stop, :normal, :ok, close_socket(state)}
-  end
+  def handle_call(:close, _from, state), do: {:stop, :normal, :ok, closing(state)}
 
+  # Options apply together or not at all; then an active owner gets what is
+  # waiting.
   def handle_call({:setopts, opts}, _from, state) do
     case Enum.reduce_while(opts, {:ok, state}, &setopt/2) do
-      {:ok, state} -> {:reply, :ok, state}
-      :error -> {:reply, {:error, :einval}, state}
+      {:ok, %{active: n} = state} when is_integer(n) and n <= 0 ->
+        {:reply, :ok, serve(passive(state))}
+
+      {:ok, state} ->
+        {:reply, :ok, serve(state)}
+
+      :error ->
+        {:reply, {:error, :einval}, state}
     end
   end
+
+  # The owner hands the socket over in two calls. This one makes `owner` the
+  # owner and holds its messages; the old owner then takes the socket's
+  # messages from its mailbox and passes them back with :release, and this
+  # process sends them on before anything newer, so they stay in order.
+  def handle_call({:controlling_process, _owner}, {pid, _}, %{owner: owner} = state)
+      when pid != owner do
+    {:reply, {:error, :not_owner}, state}
+  end
+
+  def handle_call({:controlling_process, owner}, _from, %{owner: owner} = state),
+    do: {:reply, :same, state}
+
+  def handle_call({:controlling_process, _owner}, _from, %{holding: {_, _}} = state),
+    do: {:reply, {:error, :ealready}, state}
+
+  def handle_call({:controlling_process, owner}, _from, state) do
+    state = %{
+      state
+      | owner: owner,
+        monitor: Process.monitor(owner),
+        holding: {state.owner, state.monitor}
+    }
+
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:release, messages}, {pid, _}, %{holding: {pid, _}} = state),
+    do: {:reply, :ok, hand_over(state, messages)}
+
+  def handle_call({:release, _messages}, _from, state),
+    do: {:reply, {:error, :not_owner}, state}
 
   def handle_call(:peercert, _from, %{peercert: nil} = state),
     do: {:reply, {:error, :no_peercert}, state}
@@ -242,9 +295,12 @@ defmodule Teals.Connection do
         state = %{state | sends: sends}
 
         # As :gen_tcp does, close at once: the peer is not reading.
-        if state.send_timeout_close,
-          do: {:stop, :normal, close_socket(reply_waiting(state, {:error, :closed}))},
-          else: {:noreply, pump(state)}
+        if state.send_timeout_close do
+          report_failure(state, :timeout)
+          {:stop, :normal, close_socket(reply_waiting(state, {:error, :closed}))}
+        else
+          {:noreply, pump(state)}
+        end
     end
   end
 
@@ -264,11 +320,14 @@ defmodule Teals.Connection do
   def handle_info({:EXIT, writer, reason}, %{writer: writer} = state) when reason != :normal,
     do: fail(state, {:writer, reason})
 
-  # The owner is gone: close at once, and senders that are not the owner get
-  # :closed. (Flushing what was sent comes with the rest of closing.)
-  def handle_info({:DOWN, _ref, :process, owner, _reason}, %{owner: owner} = state) do
-    {:stop, :normal, close_socket(reply_waiting(state, {:error, :closed}))}
-  end
+  # The owner is gone: close as close/1 does.
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{monitor: ref} = state),
+    do: {:stop, :normal, closing(state)}
+
+  # The old owner died while handing the socket over: its messages are lost
+  # with it, and the new owner gets what follows.
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{holding: {_, ref}} = state),
+    do: {:noreply, hand_over(state, [])}
 
   # Stale timers and a finished writer.
   def handle_info(_message, state), do: {:noreply, state}
@@ -326,7 +385,8 @@ defmodule Teals.Connection do
 
   defp progress(state), do: serve(state)
 
-  defp serve(%{recv: nil} = state), do: state
+  # A waiting recv first, else an active owner.
+  defp serve(%{recv: nil} = state), do: deliver(state)
 
   defp serve(%{recv: {from, length, {_ref, timer}}} = state) do
     case take(state, length) do
@@ -370,6 +430,55 @@ defmodule Teals.Connection do
   # writing too.
   defp shut_read(%{read: :closed} = state), do: state
   defp shut_read(state), do: serve(%{state | read: :closed, buffer: <<>>})
+
+  # Active mode: buffered plaintext goes to the owner, then the end of
+  # reading, and TCP is read while the owner wants more.
+  defp deliver(%{active: false} = state), do: state
+  defp deliver(%{holding: {_, _}} = state), do: state
+  defp deliver(%{buffer: <<>>, read: :open} = state), do: arm(state)
+  defp deliver(%{buffer: <<>>} = state), do: report_end(state)
+
+  defp deliver(state) do
+    {data, rest} = split(state.buffer)
+    send(state.owner, {:teals, state.socket, data})
+    deliver(count(%{state | buffer: rest}))
+  end
+
+  defp count(%{active: :once} = state), do: %{state | active: false}
+  defp count(%{active: 1} = state), do: passive(state)
+  defp count(%{active: n} = state) when is_integer(n), do: %{state | active: n - 1}
+  defp count(state), do: state
+
+  defp passive(state), do: notify(%{state | active: false}, {:teals_passive, state.socket})
+
+  # The end of reading disarms the socket, without a passive message. Read
+  # EOF is reported again on every arm while writing is open; any other end
+  # is reported once, and a later recv returns it.
+  defp report_end(%{reported: true} = state), do: %{state | active: false}
+
+  defp report_end(state) do
+    state = %{state | active: false}
+
+    case read_error(state) do
+      :read_closed -> notify(state, {:teals_read_closed, state.socket})
+      :closed -> notify(%{state | reported: true}, {:teals_closed, state.socket})
+      reason -> notify(%{state | reported: true}, {:teals_error, state.socket, reason})
+    end
+  end
+
+  defp notify(%{holding: nil} = state, message) do
+    send(state.owner, message)
+    state
+  end
+
+  defp notify(state, message), do: %{state | held: [message | state.held]}
+
+  # The old owner's messages, then those held meanwhile, then what is waiting.
+  defp hand_over(%{holding: {_old, monitor}} = state, messages) do
+    Process.demonitor(monitor, [:flush])
+    Enum.each(messages ++ Enum.reverse(state.held), &send(state.owner, &1))
+    serve(%{state | holding: nil, held: []})
+  end
 
   defp arm(%{armed: true} = state), do: state
 
@@ -499,6 +608,15 @@ defmodule Teals.Connection do
     reply_sends(%{state | handshake: nil, recv: nil}, reply)
   end
 
+  defp setopt({:active, active}, {:ok, state}) when is_boolean(active) or active == :once,
+    do: {:cont, {:ok, %{state | active: active}}}
+
+  # As :inet does, a count adds to the one set, and passive comes at 0 or less.
+  defp setopt({:active, n}, {:ok, state}) when is_integer(n) and n in -32_768..32_767 do
+    current = if is_integer(state.active), do: state.active, else: 0
+    {:cont, {:ok, %{state | active: current + n}}}
+  end
+
   defp setopt({:send_timeout, timeout}, {:ok, state})
        when timeout == :infinity or (is_integer(timeout) and timeout >= 0),
        do: {:cont, {:ok, %{state | send_timeout: timeout}}}
@@ -508,15 +626,38 @@ defmodule Teals.Connection do
 
   defp setopt(_opt, _acc), do: {:halt, :error}
 
-  # A failure ends the connection: whoever waits gets the reason, the writer
-  # has until close_timeout to send what is queued (such as the alert), and
-  # the socket closes.
+  # Accepts nothing more, gives the writer until close_timeout to send what is
+  # queued and close_notify, then closes the socket.
+  defp closing(%{phase: :new} = state), do: state
+
+  defp closing(state) do
+    state = reply_waiting(state, {:error, :closed})
+
+    state =
+      if state.phase == :open and state.write in [:open, :closing],
+        do: shut_write(state),
+        else: state
+
+    close_socket(flush(state, now() + state.config.close_timeout))
+  end
+
+  # A failure ends the connection: the owner is told, whoever waits gets the
+  # reason, the writer has until close_timeout to send what is queued (such as
+  # the alert), and the socket closes.
   defp fail(state, reason) do
+    report_failure(state, reason)
     state = reply_waiting(state, {:error, reason})
     deadline = now() + state.config.close_timeout
     state = flush(state, deadline)
     {:stop, :normal, close_socket(state)}
   end
+
+  # After the handshake, in any mode. While the socket is being handed over
+  # the new owner is told, ahead of the old owner's messages.
+  defp report_failure(%{phase: :open, handshake: nil} = state, reason),
+    do: send(state.owner, {:teals_error, state.socket, reason})
+
+  defp report_failure(_state, _reason), do: :ok
 
   # Waits, until the deadline, for the writer to send what is queued and for
   # the port to hand it to the kernel. The kernel delivers the rest after the

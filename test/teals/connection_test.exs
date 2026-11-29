@@ -1,5 +1,6 @@
 defmodule Teals.ConnectionTest do
-  # Teals.handshake/3 and passive recv against an OTP :ssl client and raw TCP
+  # The connection process (handshake, passive and active reading, sending,
+  # half-close, ownership and closing) against an OTP :ssl client and raw TCP
   # clients.
   use ExUnit.Case, async: true
 
@@ -523,6 +524,329 @@ defmodule Teals.ConnectionTest do
     end
   end
 
+  # Active-mode data until `size` bytes, each message at most 64 KiB.
+  defp active_all(socket, size, acc \\ []) do
+    if size <= 0 do
+      IO.iodata_to_binary(acc)
+    else
+      receive do
+        {:teals, ^socket, data} when byte_size(data) <= 64 * 1024 ->
+          active_all(socket, size - byte_size(data), [acc | data])
+      after
+        5000 -> {:incomplete, IO.iodata_to_binary(acc)}
+      end
+    end
+  end
+
+  # The client's TCP socket under OTP's TLS.
+  defp raw({:sslsocket, {:gen_tcp, raw, _, _}, _}), do: raw
+
+  describe "active mode" do
+    test "active: :once delivers one message, then waits for the next arm", ctx do
+      {socket, tls} = open(ctx)
+      :ok = :ssl.send(tls, "one")
+      assert Teals.setopts(socket, active: :once) == :ok
+      assert_receive {:teals, ^socket, "one"}, 5000
+
+      :ok = :ssl.send(tls, "two")
+      refute_receive {:teals, ^socket, _}, 200
+      assert Teals.setopts(socket, active: :once) == :ok
+      assert_receive {:teals, ^socket, "two"}, 5000
+      refute_receive {:teals_passive, ^socket}, 100
+    end
+
+    test "recv is refused while active", ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.setopts(socket, active: true) == :ok
+      assert Teals.recv(socket, 0, 100) == {:error, :einval}
+      assert Teals.setopts(socket, active: false) == :ok
+      :ok = :ssl.send(tls, "passive")
+      assert Teals.recv(socket, 0, 5000) == {:ok, "passive"}
+    end
+
+    test "active: true delivers a large transfer in order", ctx do
+      {socket, tls} = open(ctx)
+      payload = :crypto.strong_rand_bytes(4 * 1024 * 1024)
+      assert Teals.setopts(socket, active: true) == :ok
+      sender = Task.async(fn -> :ssl.send(tls, payload) end)
+      assert active_all(socket, byte_size(payload)) == payload
+      assert Task.await(sender) == :ok
+    end
+
+    test "active: n counts messages, then sends :teals_passive", ctx do
+      {socket, tls} = open(ctx)
+      # A count adds to the one set.
+      assert Teals.setopts(socket, active: 2) == :ok
+      assert Teals.setopts(socket, active: 1) == :ok
+
+      for word <- ["a", "b", "c"] do
+        :ok = :ssl.send(tls, word)
+        assert_receive {:teals, ^socket, ^word}, 5000
+      end
+
+      assert_receive {:teals_passive, ^socket}, 1000
+      :ok = :ssl.send(tls, "d")
+      refute_receive {:teals, ^socket, _}, 200
+
+      # At 0 or less the socket is passive and says so.
+      assert Teals.setopts(socket, active: -5) == :ok
+      assert_receive {:teals_passive, ^socket}, 1000
+      assert Teals.recv(socket, 0, 5000) == {:ok, "d"}
+
+      assert Teals.setopts(socket, active: 40_000) == {:error, :einval}
+      assert Teals.setopts(socket, active: :twice) == {:error, :einval}
+    end
+
+    test "reads TCP only while the owner wants data", ctx do
+      {socket, tls} = open(ctx)
+      :ok = :ssl.send(tls, "x")
+      assert Teals.setopts(socket, active: :once) == :ok
+      assert_receive {:teals, ^socket, "x"}, 5000
+
+      {:ok, [recv_oct: before]} = :inet.getstat(socket.tcp, [:recv_oct])
+      payload = :crypto.strong_rand_bytes(8 * 1024 * 1024)
+      sender = Task.async(fn -> :ssl.send(tls, payload) end)
+      Process.sleep(300)
+      assert {:ok, [recv_oct: ^before]} = :inet.getstat(socket.tcp, [:recv_oct])
+
+      assert Teals.setopts(socket, active: true) == :ok
+      assert active_all(socket, byte_size(payload)) == payload
+      assert Task.await(sender) == :ok
+    end
+
+    test "read EOF disarms the socket and comes once on each arm", ctx do
+      {socket, tls} = open(ctx)
+      :ok = :ssl.send(tls, "bye")
+      {:ok, _} = Task.start(fn -> :ssl.close(tls) end)
+
+      assert Teals.setopts(socket, active: true) == :ok
+      assert_receive {:teals, ^socket, "bye"}, 5000
+      assert_receive {:teals_read_closed, ^socket}, 5000
+      refute_receive {:teals_passive, ^socket}, 100
+
+      # Ignored, then armed again in the same process: once more each time,
+      # and not repeated while armed, whatever else happens on the socket.
+      assert Teals.setopts(socket, active: true) == :ok
+      assert_receive {:teals_read_closed, ^socket}, 1000
+      assert Teals.setopts(socket, send_timeout: 1000) == :ok
+      assert Teals.send(socket, "still writing") == :ok
+      refute_receive {:teals_read_closed, ^socket}, 200
+
+      assert Teals.setopts(socket, active: :once) == :ok
+      assert_receive {:teals_read_closed, ^socket}, 1000
+      assert Teals.recv(socket, 0, 1000) == {:error, :read_closed}
+    end
+
+    test "read EOF reported before a takeover reaches the new owner when it arms", ctx do
+      {socket, tls} = open(ctx)
+      {:ok, _} = Task.start(fn -> :ssl.close(tls) end)
+      assert Teals.setopts(socket, active: :once) == :ok
+      assert_receive {:teals_read_closed, ^socket}, 5000
+
+      test = self()
+
+      new_owner =
+        spawn(fn ->
+          receive do: (:go -> :ok)
+          # Nothing was moved: the old owner had taken the message.
+          moved = receive do: (message -> message), after: (0 -> nil)
+          :ok = Teals.setopts(socket, active: :once)
+
+          receive do
+            message -> send(test, {:new_owner, moved, message})
+          after
+            5000 -> send(test, {:new_owner, moved, :nothing})
+          end
+        end)
+
+      assert Teals.controlling_process(socket, new_owner) == :ok
+      send(new_owner, :go)
+      assert_receive {:new_owner, nil, {:teals_read_closed, ^socket}}, 6000
+    end
+
+    test "both directions ended is reported as closed, once", ctx do
+      {socket, tls} = open(ctx)
+
+      # OTP's client sometimes answers a close_notify that reaches it before
+      # its own close with a bare FIN, so it sends its close_notify first, to
+      # wait in the kernel while the server is passive. Only the socket's
+      # owner may downgrade it.
+      client =
+        Task.async(fn ->
+          receive do: (:go -> :ok)
+          :ssl.close(tls, {self(), 5000})
+        end)
+
+      :ok = :ssl.controlling_process(tls, client.pid)
+      send(client.pid, :go)
+      Process.sleep(100)
+
+      # The server shuts down writing, then reads the peer's close_notify.
+      assert Teals.shutdown(socket, :write) == :ok
+      assert {:ok, _tcp} = Task.await(client)
+      assert Teals.setopts(socket, active: true) == :ok
+      assert_receive {:teals_closed, ^socket}, 5000
+
+      assert Teals.setopts(socket, active: :once) == :ok
+      refute_receive {:teals_closed, ^socket}, 200
+      assert Teals.recv(socket, 0, 1000) == {:error, :closed}
+    end
+
+    test "truncation is reported as an error", ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.setopts(socket, active: true) == :ok
+      :ok = :ssl.send(tls, "cut")
+      :ok = :ssl.shutdown(tls, :write)
+
+      assert_receive {:teals, ^socket, "cut"}, 5000
+      assert_receive {:teals_error, ^socket, :truncated}, 5000
+      refute_receive {:teals_read_closed, ^socket}, 100
+    end
+  end
+
+  # A handshaken socket owned by a spawned process, which runs the functions
+  # it is sent.
+  defp open_owned(ctx, server_opts \\ []) do
+    client = connect(ctx.port)
+    {:ok, tcp} = :gen_tcp.accept(ctx.listen, 5000)
+    config = config(server_opts)
+    test = self()
+
+    owner =
+      spawn(fn ->
+        receive do: (:go -> :ok)
+        {:ok, socket} = Teals.handshake(tcp, config, 5000)
+        send(test, {:socket, socket})
+        owner_loop()
+      end)
+
+    :ok = :gen_tcp.controlling_process(tcp, owner)
+    send(owner, :go)
+    assert_receive {:socket, socket}, 5000
+    {:ok, tls} = Task.await(client)
+    {owner, socket, tls}
+  end
+
+  defp owner_loop do
+    receive do
+      {:run, from, fun} ->
+        send(from, {:ran, fun.()})
+        owner_loop()
+
+      {:run_and_exit, fun} ->
+        fun.()
+    end
+  end
+
+  describe "ownership" do
+    test "controlling_process moves queued messages in order, ahead of later ones", ctx do
+      {socket, tls} = open(ctx)
+      test = self()
+      payload = :crypto.strong_rand_bytes(8 * 1024 * 1024)
+
+      new_owner =
+        spawn(fn ->
+          receive do: (:go -> :ok)
+          send(test, {:received, active_all(socket, byte_size(payload))})
+        end)
+
+      assert Teals.setopts(socket, active: true) == :ok
+      sender = Task.async(fn -> :ssl.send(tls, payload) end)
+
+      # Hand over once some messages wait here, while more arrive.
+      wait_for_messages(4)
+      assert Teals.controlling_process(socket, new_owner) == :ok
+      assert Teals.recv(socket, 0, 100) == {:error, :not_owner}
+      send(new_owner, :go)
+
+      assert_receive {:received, received}, 15_000
+      assert received == payload
+      refute_received {:teals, ^socket, _}
+      assert Task.await(sender) == :ok
+    end
+
+    test "data that arrives during a handover follows the moved messages", ctx do
+      {socket, tls} = open(ctx)
+      test = self()
+
+      new_owner =
+        spawn(fn ->
+          receive do: (:go -> :ok)
+          first = receive do: (message -> message), after: (5000 -> nil)
+          second = receive do: (message -> message), after: (5000 -> nil)
+          send(test, {:received, [first, second]})
+        end)
+
+      assert Teals.setopts(socket, active: true) == :ok
+      :ok = :ssl.send(tls, "early")
+      wait_for_messages(1)
+
+      # The two steps of Teals.controlling_process/2, with data arriving
+      # between them, while messages for the new owner are held.
+      assert Teals.Connection.controlling_process(socket.pid, new_owner) == :ok
+      :ok = :ssl.send(tls, "late")
+      wait_until(fn -> :sys.get_state(socket.pid).buffer == "late" end)
+      assert_received {:teals, ^socket, "early"} = moved
+      assert Teals.Connection.release(socket.pid, [moved]) == :ok
+
+      send(new_owner, :go)
+
+      assert_receive {:received, [{:teals, ^socket, "early"}, {:teals, ^socket, "late"}]},
+                     6000
+    end
+
+    test "only the owner hands over, and to itself changes nothing", ctx do
+      {socket, tls} = open(ctx)
+
+      assert Task.async(fn -> Teals.controlling_process(socket, self()) end) |> Task.await() ==
+               {:error, :not_owner}
+
+      :ok = :ssl.send(tls, "kept")
+      assert Teals.setopts(socket, active: :once) == :ok
+      wait_for_messages(1)
+      assert Teals.controlling_process(socket, self()) == :ok
+      assert_received {:teals, ^socket, "kept"}
+    end
+
+    test "a process that is not the owner sets options, sends and shuts down writing",
+         ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.setopts(socket, active: true) == :ok
+      :ok = :ssl.send(tls, "up 1")
+      assert_receive {:teals, ^socket, "up 1"}, 5000
+
+      writer =
+        Task.async(fn ->
+          :ok = Teals.setopts(socket, send_timeout: 5000)
+          :ok = Teals.send(socket, "response")
+          receive do: (:shut -> Teals.shutdown(socket, :write))
+        end)
+
+      assert ssl_recv_all(tls, 8) == "response"
+      assert :sys.get_state(socket.pid).send_timeout == 5000
+      :ok = :ssl.send(tls, "up 2")
+      assert_receive {:teals, ^socket, "up 2"}, 5000
+
+      send(writer.pid, :shut)
+      assert Task.await(writer) == :ok
+      assert :ssl.recv(tls, 0, 5000) == {:error, :closed}
+    end
+  end
+
+  defp wait_for_messages(count) do
+    if Process.info(self(), :message_queue_len) < {:message_queue_len, count} do
+      Process.sleep(1)
+      wait_for_messages(count)
+    end
+  end
+
+  defp wait_until(check) do
+    unless check.() do
+      Process.sleep(1)
+      wait_until(check)
+    end
+  end
+
   describe "connection end" do
     test "the owner's exit closes the connection", ctx do
       client = connect(ctx.port)
@@ -555,12 +879,54 @@ defmodule Teals.ConnectionTest do
       {socket, tls} = open(ctx)
       ref = Process.monitor(socket.pid)
       # A record no key decrypts, on the client's TCP socket.
-      {:sslsocket, {:gen_tcp, raw, _, _}, _} = tls
-      :ok = :gen_tcp.send(raw, <<0x17, 3, 3, 0, 32>> <> :binary.copy(<<0xAB>>, 32))
+      :ok = :gen_tcp.send(raw(tls), <<0x17, 3, 3, 0, 32>> <> :binary.copy(<<0xAB>>, 32))
 
       assert {:error, {:tls, _}} = Teals.recv(socket, 0, 5000)
+      # The owner is told in any mode.
+      assert_receive {:teals_error, ^socket, {:tls, _}}, 1000
       assert_receive {:DOWN, ^ref, :process, _, :normal}, 5000
       assert Teals.recv(socket, 0, 100) == {:error, :closed}
+    end
+
+    test "an active owner is told of a failure", ctx do
+      {socket, tls} = open(ctx)
+      ref = Process.monitor(socket.pid)
+      assert Teals.setopts(socket, active: true) == :ok
+      :ok = :gen_tcp.send(raw(tls), <<0x17, 3, 3, 0, 32>> <> :binary.copy(<<0xAB>>, 32))
+
+      assert_receive {:teals_error, ^socket, {:tls, _}}, 5000
+      assert_receive {:DOWN, ^ref, :process, _, :normal}, 5000
+    end
+
+    test "the owner's exit right after sending delivers it all, then close_notify", ctx do
+      {owner, socket, tls} = open_owned(ctx)
+      ref = Process.monitor(socket.pid)
+      size = 4 * 1024 * 1024
+      payload = :crypto.strong_rand_bytes(size)
+      client = Task.async(fn -> {ssl_recv_all(tls, size), :ssl.recv(tls, 0, 5000)} end)
+
+      send(owner, {:run_and_exit, fn -> :ok = Teals.send(socket, payload) end})
+
+      assert Task.await(client, 10_000) == {payload, {:error, :closed}}
+      assert_receive {:DOWN, ^ref, :process, _, :normal}, 5000
+    end
+
+    test "the owner's death closes TCP within close_timeout when the peer does not read",
+         ctx do
+      {owner, socket, tls} = open_owned(ctx, close_timeout: 300)
+      ref = Process.monitor(socket.pid)
+
+      sender =
+        Task.async(fn -> Teals.send(socket, :crypto.strong_rand_bytes(32 * 1024 * 1024)) end)
+
+      assert Task.yield(sender, 300) == nil
+
+      started = System.monotonic_time(:millisecond)
+      Process.exit(owner, :kill)
+      assert_receive {:DOWN, ^ref, :process, _, :normal}, 2000
+      assert (System.monotonic_time(:millisecond) - started) in 300..1000
+      assert Task.await(sender) == {:error, :closed}
+      assert {:error, _} = drain(tls)
     end
   end
 end

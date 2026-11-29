@@ -5,19 +5,38 @@ defmodule Teals do
 
   The library is being built from the OpenSpec change
   `add-half-close-tls-server`. So far it provides `config/1`, `handshake/3`
-  on an accepted TCP socket, passive `recv/3`, `send/2` from any process,
-  half-close with `shutdown/2`, and bounded `close/1`; active mode, the Ranch
-  transport and the Cowboy stream handler follow.
+  on an accepted TCP socket, passive `recv/3` and active mode, `send/2` from
+  any process, half-close with `shutdown/2`, `controlling_process/2` and
+  bounded `close/1`; the Ranch transport and the Cowboy stream handler follow.
 
   ## Connections
 
   `handshake/3` hands the accepted socket to a connection process, which
   owns it and holds the TLS session, with a writer process beside it for the
   blocking sends. The caller becomes the socket's owner (controlling process).
-  When the owner exits, the connection closes.
+  When the owner exits, the connection closes as `close/1` does: what was
+  already sent goes out, then `close_notify`, within `close_timeout`.
 
-  TCP is read only during the handshake and while a `recv/3` waits, so a
-  peer that sends faster than the owner reads is held back by TCP.
+  TCP is read only during the handshake, while a `recv/3` waits and while the
+  owner is in active mode, so a peer that sends faster than the owner reads
+  is held back by TCP.
+
+  ## Active mode
+
+  With `setopts(socket, active: true | :once | n)` the owner receives, as
+  `:gen_tcp` owners do:
+
+    * `{:teals, socket, data}` - plaintext, at most 64 KiB per message.
+    * `{:teals_read_closed, socket}` - the peer sent `close_notify` after all
+      earlier data, and the socket can still send. It sets the socket passive
+      without a `:teals_passive` message, and each later arm reports it once
+      more.
+    * `{:teals_closed, socket}` - both directions have ended (or reading was
+      shut down).
+    * `{:teals_error, socket, reason}` - `:truncated` when TCP ended without
+      `close_notify`, or why the connection failed. A failure is reported in
+      any mode before the connection ends.
+    * `{:teals_passive, socket}` - an `active: n` count reached 0.
   """
 
   # Teals.send/2 sends on a socket.
@@ -181,6 +200,7 @@ defmodule Teals do
     * `:timeout` - nothing arrived in time; the connection stays usable.
     * `:closed` - the connection has ended.
     * `:not_owner` - the caller is not the owner.
+    * `:einval` - the socket is in active mode.
     * `{:tls, message}` - the peer sent something TLS refuses; the connection
       ends.
   """
@@ -250,6 +270,10 @@ defmodule Teals do
   @doc """
   Sets socket options. Any process may call it.
 
+    * `active` - `false` (the default), `true`, `:once`, or a count from
+      -32,768 to 32,767 that adds to the current one; at 0 or less the socket
+      becomes passive and the owner receives `{:teals_passive, socket}`. See
+      the module documentation for the messages.
     * `send_timeout` - milliseconds a `send/2` may go without progress before
       it returns `{:error, :timeout}`, or `:infinity` (the default). Applies
       to sends that start afterwards.
@@ -261,6 +285,47 @@ defmodule Teals do
   """
   @spec setopts(Socket.t(), keyword()) :: :ok | {:error, :einval | :closed}
   def setopts(%Socket{pid: pid}, opts) when is_list(opts), do: Connection.setopts(pid, opts)
+
+  @doc """
+  Makes `pid` the socket's owner. Only the owner may call it.
+
+  Active-mode messages for the socket already in the caller's mailbox move to
+  the new owner, in order and ahead of any later message.
+
+  Returns `:ok`, or `{:error, reason}` where `reason` is `:not_owner`,
+  `:closed`, or `:ealready` while an earlier handover is unfinished.
+  """
+  @spec controlling_process(Socket.t(), pid()) :: :ok | {:error, term()}
+  def controlling_process(%Socket{pid: pid} = socket, owner) when is_pid(owner) do
+    case Connection.controlling_process(pid, owner) do
+      :ok ->
+        messages = take_messages(socket, [])
+
+        # If the connection ended meanwhile, pass them on directly.
+        with {:error, _} = error <- Connection.release(pid, messages) do
+          Enum.each(messages, &Kernel.send(owner, &1))
+          error
+        end
+
+      :same ->
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp take_messages(socket, acc) do
+    receive do
+      {:teals, ^socket, _data} = message -> take_messages(socket, [message | acc])
+      {:teals_read_closed, ^socket} = message -> take_messages(socket, [message | acc])
+      {:teals_closed, ^socket} = message -> take_messages(socket, [message | acc])
+      {:teals_error, ^socket, _reason} = message -> take_messages(socket, [message | acc])
+      {:teals_passive, ^socket} = message -> take_messages(socket, [message | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
 
   @doc """
   The client's certificate in DER, or `{:error, :no_peercert}` if it sent none.
