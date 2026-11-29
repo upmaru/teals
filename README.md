@@ -30,7 +30,9 @@ mise run check
 Developing this library builds the NIF from source. Building fetches the
 locked Rust crates from crates.io unless they are already in your Cargo cache.
 The tests also build a Go TLS client from `test/go_client`, which uses only
-Go's standard library; `mix test --exclude go` skips its cases.
+Go's standard library; `mix test --exclude go` skips its cases. Tests that
+drive the `incus` or Docker CLI, each with scratch configuration in a temporary
+directory, run only when that CLI is on the `PATH`.
 
 ## License
 

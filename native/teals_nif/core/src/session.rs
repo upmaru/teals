@@ -437,6 +437,86 @@ mod tests {
         assert_eq!(server.peer_certificate(), None);
     }
 
+    /// The CA names (DER) and signature schemes of a certificate request.
+    type Asked = (Vec<Vec<u8>>, Vec<u16>);
+
+    /// Records the server's certificate request, and sends no certificate.
+    #[derive(Debug, Default)]
+    struct CertificateRequest(std::sync::Mutex<Option<Asked>>);
+
+    impl rustls::client::ResolvesClientCert for CertificateRequest {
+        fn resolve(
+            &self,
+            names: &[&[u8]],
+            schemes: &[SignatureScheme],
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            let names = names.iter().map(|n| n.to_vec()).collect();
+            let schemes = schemes.iter().map(|&s| u16::from(s)).collect();
+            *self.0.lock().unwrap() = Some((names, schemes));
+            None
+        }
+
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+
+    /// The CA names and signature schemes the server asks a client for, if
+    /// it asks.
+    fn certificate_request(verify: Verify, cacerts: Option<&[u8]>) -> Option<Asked> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let request = Arc::new(CertificateRequest::default());
+        let config = ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyServer(provider)))
+            .with_client_cert_resolver(request.clone());
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut client = ClientConnection::new(Arc::new(config), name).unwrap();
+        let mut server = server(verify, cacerts, &[]);
+        let fed = server.feed(&outgoing(&mut client)).unwrap();
+        incoming(&mut client, &fed.ciphertext);
+        assert!(!client.is_handshaking());
+        request.0.lock().unwrap().take()
+    }
+
+    #[test]
+    fn certificate_request_by_mode() {
+        let ca = fixture!("ca/cert.pem");
+        assert_eq!(certificate_request(Verify::None, None), None);
+
+        let (names, schemes) = certificate_request(Verify::Request, None).unwrap();
+        assert!(names.is_empty(), "{names:?}");
+        // The key types the spec supports have a scheme; P-521, Ed448 and
+        // RSA-PSS keys (rsa_pss_pss_*) do not.
+        for scheme in [
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ED25519,
+            SignatureScheme::RSA_PSS_SHA256,
+        ] {
+            assert!(
+                schemes.contains(&u16::from(scheme)),
+                "{scheme:?} in {schemes:x?}"
+            );
+        }
+        for scheme in [0x0603, 0x0808, 0x0809, 0x080a, 0x080b] {
+            assert!(!schemes.contains(&scheme), "{scheme:#06x} in {schemes:x?}");
+        }
+
+        for verify in [Verify::Optional, Verify::Required] {
+            let (names, request_schemes) = certificate_request(verify, Some(ca)).unwrap();
+            assert_eq!(names.len(), 1, "{verify:?}");
+            let ca_name = b"teals test CA";
+            assert!(
+                names[0].windows(ca_name.len()).any(|w| w == ca_name),
+                "{verify:?}"
+            );
+            assert_eq!(request_schemes, schemes, "{verify:?}");
+        }
+    }
+
     #[test]
     fn handshake_failure_returns_the_alert_and_ends_the_connection() {
         let ca = fixture!("ca/cert.pem");
