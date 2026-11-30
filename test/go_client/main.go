@@ -138,6 +138,8 @@ func main() {
 	parallel := flag.Int("parallel", 1, "hold, churn: connections at a time")
 	duration := flag.Duration("duration", 0, "churn: stop starting connections after this long")
 	modes := flag.String("modes", "e", "churn: exchanges to cycle through (see fleet.go)")
+	path := flag.String("path", "/raw", "upgrade: the path to ask an upgrade of")
+	early := flag.String("early", "", "upgrade: send data and close_notify before the 101 response, \"separate\" or \"together\" with the request (see upgrade.go)")
 	flag.Parse()
 
 	// Fleet cases run many connections and print their own summary.
@@ -175,6 +177,8 @@ func main() {
 		err = c.abandon(*send, *read)
 	case "corrupt":
 		err = c.corrupt(*send, *corrupt, *batch)
+	case "upgrade":
+		err = c.upgrade(*path, *send, *early)
 	default:
 		err = fmt.Errorf("unknown case %q", *name)
 	}
