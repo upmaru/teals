@@ -54,6 +54,8 @@ defmodule Teals.MixProject do
       # The Ranch transport and Cowboy stream handler are optional.
       {:ranch, "~> 2.2", optional: true},
       {:cowboy, "~> 2.12", optional: true},
+      # Tests read the client certificate through Plug as well as Cowboy.
+      {:plug_cowboy, "~> 2.7", only: :test},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false}
     ]

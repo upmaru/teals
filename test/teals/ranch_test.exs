@@ -1,6 +1,7 @@
 defmodule Teals.RanchTest do
   # Teals.Ranch under real Ranch listeners, TCP and Unix domain, against an
-  # OTP :ssl client; and the library without Ranch, in a VM of its own.
+  # OTP :ssl client; and the library without Ranch or Cowboy, in VMs of their
+  # own.
   use ExUnit.Case, async: true
 
   # Clients and Ranch log failed handshakes.
@@ -412,51 +413,77 @@ defmodule Teals.RanchTest do
     refute File.exists?(path)
   end
 
-  # The library built and used in a VM without Ranch: lib/teals/ranch.ex
-  # compiles to nothing, without diagnostics, and a handshake still works.
-  test "without Ranch, the transport is left out and the rest works" do
-    dir = Path.join(System.tmp_dir!(), "teals-no-ranch-#{System.unique_integer([:positive])}")
+  # The library built and used in a VM without its optional dependencies:
+  # the modules that need them compile to nothing, without diagnostics, and a
+  # handshake still works.
+  describe "optional dependencies" do
+    @cowboy_apps ~w(cowboy cowlib cowboy_telemetry plug_cowboy)
+
+    test "without Ranch, the transport and the stream handler are left out" do
+      assert without(~w(ranch) ++ @cowboy_apps, ["Elixir.Teals.Ranch", "Elixir.Teals.Cowboy"]) =~
+               "ranch: false, cowboy: false, ok"
+    end
+
+    test "with Ranch but without Cowboy, only the stream handler is left out" do
+      assert without(@cowboy_apps, ["Elixir.Teals.Cowboy"]) =~ "ranch: true, cowboy: false, ok"
+    end
+  end
+
+  # Runs optional_script/0 on this build's :teals less the modules named by
+  # `prefixes`, and its dependencies less `apps`; returns its output.
+  defp without(apps, prefixes) do
+    dir = Path.join(System.tmp_dir!(), "teals-optional-#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(dir) end)
     build = Path.dirname(Application.app_dir(:teals))
-
-    # This build's :teals, less the transport, and its other dependencies.
     ebin = Path.join([dir, "teals", "ebin"])
     File.mkdir_p!(ebin)
 
     for file <- File.ls!(Path.join([build, "teals", "ebin"])),
-        not String.starts_with?(file, "Elixir.Teals.Ranch"),
+        not String.starts_with?(file, prefixes),
         do: File.cp!(Path.join([build, "teals", "ebin", file]), Path.join(ebin, file))
 
     File.ln_s!(Path.join([build, "teals", "priv"]), Path.join([dir, "teals", "priv"]))
 
     paths =
-      for app <- File.ls!(build), app not in ~w(teals ranch cowboy cowlib) do
+      for app <- File.ls!(build), app not in ["teals" | apps] do
         ["-pa", Path.join([build, app, "ebin"])]
       end
 
     script = Path.join(dir, "check.exs")
-    File.write!(script, no_ranch_script())
+    File.write!(script, optional_script())
+    lib = Path.expand("../../lib/teals", __DIR__)
 
     {output, status} =
       System.cmd(
         System.find_executable("elixir"),
-        List.flatten(paths) ++
-          ["-pa", ebin, script, Path.expand("../../lib/teals/ranch.ex", __DIR__), @fixtures],
+        List.flatten(paths) ++ ["-pa", ebin, script, @fixtures, lib],
         stderr_to_stdout: true
       )
 
     assert status == 0, output
-    assert output =~ "no ranch: ok"
+    output
   end
 
-  defp no_ranch_script do
+  defp optional_script do
     ~S"""
-    [source, fixtures] = System.argv()
-    false = Code.ensure_loaded?(:ranch_transport)
-    false = Code.ensure_loaded?(Teals.Ranch)
+    [fixtures, lib] = System.argv()
+    ranch = Code.ensure_loaded?(:ranch_transport)
+    cowboy = Code.ensure_loaded?(:cowboy_stream)
+    ^ranch = Code.ensure_loaded?(Teals.Ranch)
+    ^cowboy = Code.ensure_loaded?(Teals.Cowboy.StreamHandler)
 
-    {[], []} = Code.with_diagnostics(fn -> Code.compile_file(source) end)
-    false = Code.ensure_loaded?(Teals.Ranch)
+    # Each module whose dependency is missing compiles to nothing.
+    sources =
+      [{ranch, "ranch.ex"}, {cowboy, "cowboy/stream_handler.ex"}]
+      |> Enum.reject(&elem(&1, 0))
+      |> Enum.map(&Path.join(lib, elem(&1, 1)))
+
+    for source <- sources do
+      {[], []} = Code.with_diagnostics(fn -> Code.compile_file(source) end)
+    end
+
+    ^ranch = Code.ensure_loaded?(Teals.Ranch)
+    ^cowboy = Code.ensure_loaded?(Teals.Cowboy.StreamHandler)
 
     {:ok, _} = Application.ensure_all_started(:ssl)
     identity = Path.join([fixtures, "identity", "ec-p256"])
@@ -482,7 +509,7 @@ defmodule Teals.RanchTest do
     {:ok, socket} = Teals.handshake(tcp, config, 5000)
     :ok = Teals.send(socket, "ok")
     {:ok, "ok"} = Task.await(client)
-    IO.puts("no ranch: ok")
+    IO.puts("ranch: #{ranch}, cowboy: #{cowboy}, ok")
     """
   end
 
