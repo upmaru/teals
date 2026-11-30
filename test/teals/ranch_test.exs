@@ -288,6 +288,8 @@ defmodule Teals.RanchTest do
 
       ref =
         listen(fn socket, transport ->
+          # Not before the test monitors this process.
+          receive do: (:go -> :ok)
           :ok = transport.send(socket, data)
           :ok = transport.shutdown(socket, :write)
           :ok = transport.setopts(socket, linger: {true, 0})
@@ -297,6 +299,7 @@ defmodule Teals.RanchTest do
       {:ok, tls} = connect(ref)
       {pid, _socket} = accepted()
       monitor = Process.monitor(pid)
+      send(pid, :go)
       # The client reads only after the protocol has gone, so the response
       # is still queued when zero linger is set.
       assert_receive :exiting, 5000
