@@ -10,8 +10,8 @@ defmodule Teals.Connection do
   # fed to the NIF in chunks of at most 64 KiB; a recv with timeout 0 reads
   # what has already arrived instead. Plaintext that arrives beyond what a
   # recv asked for, or while the owner is passive, stays in the buffer. An
-  # active owner gets it in messages of at most 64 KiB, then the end of
-  # reading.
+  # active owner gets it in messages of at most 64 KiB, or the smaller
+  # `buffer` option, then the end of reading.
   #
   # A send takes the caller's whole binary. Sends are served in arrival order,
   # each encrypted in 64 KiB chunks while the writer holds less than 512 KiB
@@ -66,6 +66,9 @@ defmodule Teals.Connection do
     half_close: true,
     # false, true, :once or the messages left before passive.
     active: false,
+    # The most plaintext in one active-mode message: the `buffer` option,
+    # capped at 64 KiB.
+    message_size: @chunk,
     # Whether the end of reading, other than read EOF, was reported to an
     # active owner; it is reported once.
     reported: false,
@@ -501,8 +504,13 @@ defmodule Teals.Connection do
   defp deliver(%{buffer: <<>>, read: :open} = state), do: arm(state)
   defp deliver(%{buffer: <<>>} = state), do: report_end(state)
 
-  defp deliver(state) do
-    {data, rest} = split(state.buffer)
+  defp deliver(%{buffer: buffer, message_size: size} = state) do
+    {data, rest} =
+      case buffer do
+        <<data::binary-size(size), rest::binary>> -> {data, rest}
+        data -> {data, <<>>}
+      end
+
     send(state.owner, {:teals, state.socket, data})
     deliver(count(%{state | buffer: rest}))
   end
@@ -705,6 +713,10 @@ defmodule Teals.Connection do
 
   defp setopt({:half_close, half_close}, {:ok, state}) when is_boolean(half_close),
     do: {:cont, {:ok, %{state | half_close: half_close}}}
+
+  # On :inet it sizes the driver's reads; here it caps the data in one message.
+  defp setopt({:buffer, size}, {:ok, state}) when is_integer(size) and size > 0,
+    do: {:cont, {:ok, %{state | message_size: min(size, @chunk)}}}
 
   defp setopt(_opt, _acc), do: {:halt, :error}
 

@@ -7,9 +7,9 @@ defmodule Teals do
   `add-half-close-tls-server`. So far it provides `config/1`, `handshake/3`
   on an accepted TCP socket, passive `recv/3` and active mode, `send/2` from
   any process, half-close with `shutdown/2`, `controlling_process/2` and
-  bounded `close/1`, and `half_close: false` for sockets that should end on
-  the peer's `close_notify`; the Ranch transport and the Cowboy stream
-  handler follow.
+  bounded `close/1`, `half_close: false` for sockets that should end on the
+  peer's `close_notify`, and the Ranch transport `Teals.Ranch`; the Cowboy
+  stream handler follows.
 
   ## Connections
 
@@ -28,7 +28,8 @@ defmodule Teals do
   With `setopts(socket, active: true | :once | n)` the owner receives, as
   `:gen_tcp` owners do:
 
-    * `{:teals, socket, data}` - plaintext, at most 64 KiB per message.
+    * `{:teals, socket, data}` - plaintext, at most 64 KiB per message, or
+      the smaller `buffer` option (see `setopts/2`).
     * `{:teals_read_closed, socket}` - the peer sent `close_notify` after all
       earlier data, and the socket can still send. It sets the socket passive
       without a `:teals_passive` message, and each later arm reports it once
@@ -288,6 +289,9 @@ defmodule Teals do
       goes back after the sends already waiting, and later sends return
       `{:error, :closed}`. Set after read EOF, it takes effect at once: the
       next arm or `recv/3` reports the connection closed.
+    * `buffer` - the most plaintext, in bytes, in one active-mode
+      `{:teals, socket, data}` message. Default and limit 64 KiB; a larger
+      value means 64 KiB. Passive `recv/3` is unaffected.
 
   Any other option, or an invalid value, returns `{:error, :einval}` and sets
   nothing.
