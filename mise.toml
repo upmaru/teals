@@ -26,6 +26,10 @@ run = "native/teals_nif/core/fuzz/run.sh"
 description = "Run the teals_core and Elixir tests under AddressSanitizer on a nightly toolchain"
 run = "native/teals_nif/asan.sh"
 
+[tasks.load]
+description = "Run the load tests alone: memory per connection, handshake load and a long run"
+run = "MIX_ENV=test mix test --only load"
+
 [tasks.check]
 description = "Format, compile, Credo, cargo fmt, clippy and tests, gofmt and go vet, Elixir tests and OpenSpec validation"
 run = [

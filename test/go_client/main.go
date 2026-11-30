@@ -134,7 +134,26 @@ func main() {
 	trail := flag.String("trail", "", "reply: after close_notify, also send garbage or a copy of the last record")
 	corrupt := flag.String("corrupt", "", "corrupt: break the next record's tag, length or type")
 	batch := flag.Bool("batch", false, "corrupt: read a line from stdin, then send the bytes and the broken record in one TCP write")
+	conns := flag.Int("conns", 0, "hold, churn: connections in all (churn: 0 for no limit)")
+	parallel := flag.Int("parallel", 1, "hold, churn: connections at a time")
+	duration := flag.Duration("duration", 0, "churn: stop starting connections after this long")
+	modes := flag.String("modes", "e", "churn: exchanges to cycle through (see fleet.go)")
 	flag.Parse()
+
+	// Fleet cases run many connections and print their own summary.
+	if *name == "hold" || *name == "churn" {
+		f, err := newFleet(*addr, *ca, *parallel)
+		if err == nil && *name == "hold" {
+			err = f.hold(*conns, *send)
+		} else if err == nil {
+			err = f.churn(*conns, *duration, *send, *modes)
+		}
+		if err != nil {
+			fail(err)
+		}
+		f.report()
+		return
+	}
 
 	c, err := dial(*addr, *ca)
 	if err != nil {
@@ -178,7 +197,7 @@ func fail(err error) {
 	os.Exit(1)
 }
 
-func dial(addr, ca string) (*client, error) {
+func loadRoots(ca string) (*x509.CertPool, error) {
 	pem, err := os.ReadFile(ca)
 	if err != nil {
 		return nil, err
@@ -187,13 +206,27 @@ func dial(addr, ca string) (*client, error) {
 	if !roots.AppendCertsFromPEM(pem) {
 		return nil, errors.New("no certificate in " + ca)
 	}
+	return roots, nil
+}
 
-	tcp, err := net.DialTimeout("tcp", addr, 5*time.Second)
+func dial(addr, ca string) (*client, error) {
+	roots, err := loadRoots(ca)
 	if err != nil {
 		return nil, err
 	}
 	// No case should take this long; a stalled one fails instead of hanging.
-	if err := tcp.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+	return connect(addr, roots, time.Now().Add(30*time.Second))
+}
+
+// connect dials addr and completes a handshake, with a deadline on the TCP
+// connection.
+func connect(addr string, roots *x509.CertPool, deadline time.Time) (*client, error) {
+	tcp, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if err := tcp.SetDeadline(deadline); err != nil {
+		tcp.Close()
 		return nil, err
 	}
 
@@ -204,6 +237,7 @@ func dial(addr, ca string) (*client, error) {
 		MinVersion: tls.VersionTLS13,
 	})
 	if err := conn.Handshake(); err != nil {
+		tcp.Close()
 		return nil, err
 	}
 	return &client{tls: conn, spy: spy, sent: newStream(), recv: newStream()}, nil

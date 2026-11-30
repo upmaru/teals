@@ -55,6 +55,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends incus-client
       - run: mise run check
+      # 1000 connections are 2000 sockets with the Go client's; macOS runners
+      # start at 256.
+      - run: ulimit -n 8192 && mise run load
   asan:
     strategy:
       fail-fast: false
