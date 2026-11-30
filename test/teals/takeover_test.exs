@@ -35,8 +35,9 @@ defmodule Teals.TakeoverTest do
       do: session(socket, transport, buffer, opts)
 
     def takeover(_parent, _ref, socket, transport, _opts, buffer, %{mode: :relay} = opts) do
+      # Linked, so stopping the listener also ends a relay still waiting.
       relay =
-        spawn(fn ->
+        spawn_link(fn ->
           receive do: (:go -> session(socket, transport, buffer, opts))
         end)
 

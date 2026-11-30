@@ -144,7 +144,8 @@ defmodule Teals.DockerTest do
     # In Cowboy's connection process: moves the socket to a session process,
     # as a relay does, and waits for it.
     def takeover(_parent, _ref, socket, transport, _opts, buffer, session) do
-      pid = spawn(fn -> receive do: (:go -> run(socket, transport, buffer, session)) end)
+      # Linked, so stopping the listener also ends a session still waiting.
+      pid = spawn_link(fn -> receive do: (:go -> run(socket, transport, buffer, session)) end)
       monitor = Process.monitor(pid)
       :ok = transport.controlling_process(socket, pid)
       send(pid, :go)
@@ -157,13 +158,20 @@ defmodule Teals.DockerTest do
       {state, eof} = read(socket, transport, state, session.stdin)
       Process.sleep(300)
 
+      # With stdin, the done line only after read EOF: without it the
+      # output differs and the test fails.
       line =
-        if session.stdin do
-          {n, hash} = state
-          digest = Base.encode16(:crypto.hash_final(hash), case: :lower)
-          "done #{n} #{binary_part(digest, 0, 16)}\n"
-        else
-          "hello (client EOF before output: #{eof})\n"
+        case {session.stdin, eof} do
+          {true, true} ->
+            {n, hash} = state
+            digest = Base.encode16(:crypto.hash_final(hash), case: :lower)
+            "done #{n} #{binary_part(digest, 0, 16)}\n"
+
+          {true, false} ->
+            "no read EOF after #{elem(state, 0)} bytes\n"
+
+          {false, eof} ->
+            "hello (client EOF before output: #{eof})\n"
         end
 
       :ok = frame(socket, transport, line)
