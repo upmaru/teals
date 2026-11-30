@@ -133,6 +133,7 @@ func main() {
 	wait := flag.Bool("wait", false, "reply: read a line from stdin before sending, and another before reading")
 	trail := flag.String("trail", "", "reply: after close_notify, also send garbage or a copy of the last record")
 	corrupt := flag.String("corrupt", "", "corrupt: break the next record's tag, length or type")
+	batch := flag.Bool("batch", false, "corrupt: read a line from stdin, then send the bytes and the broken record in one TCP write")
 	flag.Parse()
 
 	c, err := dial(*addr, *ca)
@@ -154,7 +155,7 @@ func main() {
 	case "abandon":
 		err = c.abandon(*send, *read)
 	case "corrupt":
-		err = c.corrupt(*send, *corrupt)
+		err = c.corrupt(*send, *corrupt, *batch)
 	default:
 		err = fmt.Errorf("unknown case %q", *name)
 	}
@@ -428,8 +429,9 @@ func (c *client) trailing(kind string) ([]byte, error) {
 // corrupt: send n bytes, then one more record of 1000 bytes, not counted as
 // sent, with its last byte (the authentication tag) flipped ("tag"), its
 // length over the limit ("length") or an unknown content type ("type"); then
-// read until the server's alert.
-func (c *client) corrupt(n int64, kind string) error {
+// read until the server's alert. With batch, it starts when the test writes a
+// line to stdin, and the n bytes share the broken record's TCP write.
+func (c *client) corrupt(n int64, kind string, batch bool) error {
 	edits := map[string]func([]byte) []byte{
 		"tag":    func(b []byte) []byte { b[len(b)-1] ^= 1; return b },
 		"length": func(b []byte) []byte { b[3], b[4] = 0x48, 0x01; return b },
@@ -438,6 +440,12 @@ func (c *client) corrupt(n int64, kind string) error {
 	edit, ok := edits[kind]
 	if !ok {
 		return fmt.Errorf("unknown corruption %q", kind)
+	}
+	if batch {
+		if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+			return err
+		}
+		c.spy.hold = true
 	}
 	if err := c.write(n); err != nil {
 		return err

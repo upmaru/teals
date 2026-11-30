@@ -85,7 +85,8 @@ defmodule Teals.GoClientTest do
     output |> String.split("\n", trim: true) |> List.last() |> :json.decode()
   end
 
-  defp accept(ctx, opts \\ []) do
+  # tcp_opts apply to the accepted socket, before the handshake.
+  defp accept(ctx, opts \\ [], tcp_opts \\ []) do
     {:ok, config} =
       Teals.config(
         [certfile: Path.join(@identity, "cert.pem"), keyfile: Path.join(@identity, "key.pem")] ++
@@ -93,6 +94,7 @@ defmodule Teals.GoClientTest do
       )
 
     {:ok, tcp} = :gen_tcp.accept(ctx.listen, 5000)
+    :ok = :inet.setopts(tcp, tcp_opts)
     {:ok, socket} = Teals.handshake(tcp, config, 5000)
     socket
   end
@@ -388,6 +390,42 @@ defmodule Teals.GoClientTest do
       assert sent(result) == request
       assert result["end"] == "remote error: tls: bad record MAC"
     end
+
+    # The data and the broken record arrive in one TCP read, more than the
+    # owner takes at once: the rest stays for it, then the failure is reported.
+    # The inet driver hands over at most `buffer` bytes per read, so the tests
+    # raise it, and wait for everything to arrive before reading.
+    test "a recv of 1 byte leaves the rest of the data for later", ctx do
+      client = go(ctx, "corrupt", ["-send", 1000, "-corrupt", "tag", "-batch"])
+      socket = accept(ctx, [], buffer: 64 * 1024)
+      proceed(client)
+      Process.sleep(200)
+
+      assert {:ok, first} = Teals.recv(socket, 1, 5000)
+      # The TLS connection has ended; only the data is left.
+      assert Teals.send(socket, "late") == {:error, :closed}
+      result = await(client)
+      assert result["end"] == "remote error: tls: bad record MAC"
+      refute_received {:teals_error, ^socket, _}
+
+      assert {:ok, rest} = Teals.recv(socket, 0, 1000)
+      assert sent(result) == digest(add(stream(), first <> rest))
+      assert_receive {:teals_error, ^socket, {:tls, _}}
+      assert Teals.recv(socket, 0, 1000) == {:error, :closed}
+    end
+
+    test "active: 1 gets the rest of the data after re-arming", ctx do
+      client = go(ctx, "corrupt", ["-send", 200_000, "-corrupt", "tag", "-batch"])
+      socket = accept(ctx, [], buffer: @mib)
+      proceed(client)
+      Process.sleep(200)
+
+      assert {request, {:teals_error, ^socket, {:tls, _}}} = active_counted_to_end(socket)
+      refute_receive {:teals_error, ^socket, _}, 200
+      result = await(client)
+      assert sent(result) == request
+      assert result["end"] == "remote error: tls: bad record MAC"
+    end
   end
 
   describe "bytes after the peer's close_notify" do
@@ -407,6 +445,24 @@ defmodule Teals.GoClientTest do
         assert received(result) == reply
         assert result["end"] == "close_notify+fin"
       end
+    end
+  end
+
+  # Active reads one message at a time, with `active: 1` set again after each
+  # passive, until the socket's first message that is not data or passive.
+  defp active_counted_to_end(socket, acc \\ stream()) do
+    Teals.setopts(socket, active: 1)
+    receive_counted(socket, acc)
+  end
+
+  defp receive_counted(socket, acc) do
+    receive do
+      {:teals, ^socket, data} -> receive_counted(socket, add(acc, data))
+      {:teals_passive, ^socket} -> active_counted_to_end(socket, acc)
+      {_tag, ^socket} = message -> {digest(acc), message}
+      {_tag, ^socket, _reason} = message -> {digest(acc), message}
+    after
+      10_000 -> {digest(acc), :timeout}
     end
   end
 

@@ -104,9 +104,10 @@ certificate SHALL be available as DER.
 Data SHALL arrive in order and unmodified in both directions. One `send` call's
 bytes MUST NOT interleave with another's. When the peer does not read, `send`
 SHALL block instead of queueing without bound, and receiving MUST continue. A
-record that fails to decrypt or parse SHALL end the connection with the TLS
-alert, after the data of the records before it reaches a waiting `recv` or an
-active owner.
+record that fails to decrypt or parse SHALL end the TLS connection with the
+alert at once. The data of the records before it SHALL stay available to
+`recv` and active mode until the owner has taken it, and the failure SHALL be
+reported after that data.
 
 #### Scenario: Peer writes before reading
 
@@ -124,6 +125,13 @@ active owner.
   same TCP read or earlier
 - **THEN** the owner reading the socket receives the data of those records,
   then the failure once, and the client receives the alert
+
+#### Scenario: Corrupted record after more data than the owner takes at once
+
+- **WHEN** a bounded `recv` or an `active: 1` owner takes less than the data
+  that arrived with a record that fails to decrypt
+- **THEN** sending fails at once, the rest of the data is returned by later
+  reads, and the failure is reported after it
 
 #### Scenario: Send timeout
 
