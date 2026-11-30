@@ -69,6 +69,9 @@ defmodule Teals.Connection do
     # Whether the end of reading, other than read EOF, was reported to an
     # active owner; it is reported once.
     reported: false,
+    # Why reading failed, once the TLS connection has ended with plaintext
+    # still buffered for the owner; the process ends when it has all gone.
+    failed: nil,
     # {old owner, its monitor} while controlling_process moves the old
     # owner's messages; nothing is sent to the owner meanwhile but what is
     # held, newest first.
@@ -150,7 +153,7 @@ defmodule Teals.Connection do
   def handle_call({:recv, length, timeout}, from, state) do
     case take(state, length) do
       {:reply, reply, state} ->
-        {:reply, reply, state}
+        {:reply, reply, drained(state)}
 
       :wait when timeout == 0 ->
         poll(%{state | recv: {from, length, {make_ref(), nil}}})
@@ -266,7 +269,7 @@ defmodule Teals.Connection do
   def handle_info({:tcp, tcp, data}, %{tcp: tcp} = state) do
     case feed(%{state | armed: false}, data) do
       {:ok, state} -> {:noreply, progress(end_without_half_close(state))}
-      {:error, reason, state} -> fail(state, reason)
+      {:error, reason, state} -> fail_read(state, reason)
     end
   end
 
@@ -289,6 +292,12 @@ defmodule Teals.Connection do
   end
 
   def handle_info(:handshake_timeout, %{phase: :handshaking} = state), do: fail(state, :timeout)
+
+  # A failed connection's plaintext has all gone to the owner.
+  def handle_info(:drained, %{failed: reason, buffer: <<>>} = state) when reason != nil do
+    report_failure(state, reason)
+    {:stop, :normal, state}
+  end
 
   # Nothing waits any more, so reading stops; a delivery already on its way
   # is kept for the next recv.
@@ -372,8 +381,8 @@ defmodule Teals.Connection do
         phase = if tls_state == :handshaking, do: :handshaking, else: :open
         {:ok, %{state | buffer: state.buffer <> plaintext, read: read, phase: phase}}
 
-      {:error, reason, ciphertext} ->
-        {:error, reason, write(state, ciphertext)}
+      {:error, reason, plaintext, ciphertext} ->
+        {:error, reason, %{write(state, ciphertext) | buffer: state.buffer <> plaintext}}
     end
   end
 
@@ -398,7 +407,7 @@ defmodule Teals.Connection do
   defp progress(state), do: serve(state)
 
   # A waiting recv first, else an active owner.
-  defp serve(%{recv: nil} = state), do: deliver(state)
+  defp serve(%{recv: nil} = state), do: drained(deliver(state))
 
   # Another process may have made the socket active while the recv waited:
   # once the recv is answered, the owner gets the rest as messages.
@@ -407,7 +416,7 @@ defmodule Teals.Connection do
       {:reply, reply, state} ->
         cancel(timer)
         GenServer.reply(from, reply)
-        deliver(%{state | recv: nil})
+        drained(deliver(%{state | recv: nil}))
 
       :wait ->
         arm(state)
@@ -419,13 +428,13 @@ defmodule Teals.Connection do
   defp poll(%{recv: {_from, length, _timer}} = state) do
     case take(state, length) do
       {:reply, reply, state} ->
-        {:reply, reply, %{state | recv: nil}}
+        {:reply, reply, drained(%{state | recv: nil})}
 
       :wait ->
         case read_now(state) do
           {:ok, state} -> poll(end_without_half_close(state))
           :empty -> {:reply, {:error, :timeout}, %{state | recv: nil}}
-          {:error, reason, state} -> fail(state, reason)
+          {:error, reason, state} -> fail_read(state, reason)
         end
     end
   end
@@ -714,9 +723,39 @@ defmodule Teals.Connection do
     close_socket(flush(state, now() + state.config.close_timeout))
   end
 
+  # Input that fails after the handshake: the data of the records before it
+  # goes, as at the end of reading, to a waiting recv or an active owner, with
+  # the failure after it. What they do not take yet stays: the TLS connection
+  # ends now, as fail/2 ends it, but the process keeps the plaintext for later
+  # recv calls or active messages, and reports the failure and ends once it
+  # has all gone (drained/1).
+  defp fail_read(%{phase: :open, handshake: nil} = state, reason) do
+    case serve(%{state | read: {:error, reason}}) do
+      %{buffer: <<>>} = state ->
+        fail(state, reason)
+
+      state ->
+        state = reply_sends(state, {:error, reason})
+        state = close_socket(flush(state, now() + state.config.close_timeout))
+        {:noreply, %{state | failed: reason, write: {:error, reason}, queued: 0, armed: false}}
+    end
+  end
+
+  defp fail_read(state, reason), do: fail(state, reason)
+
+  # Ends a failed connection once its plaintext has all gone; the message
+  # lets the reply that took the last of it go first.
+  defp drained(%{failed: reason, buffer: <<>>} = state) when reason != nil do
+    send(self(), :drained)
+    state
+  end
+
+  defp drained(state), do: state
+
   # A failure ends the connection: the owner is told, whoever waits gets the
   # reason, the writer has until close_timeout to send what is queued (such as
   # the alert), and the socket closes.
+
   defp fail(state, reason) do
     report_failure(state, reason)
     state = reply_waiting(state, {:error, reason})
@@ -727,6 +766,8 @@ defmodule Teals.Connection do
 
   # After the handshake, in any mode. While the socket is being handed over
   # the new owner is told, ahead of the old owner's messages.
+  defp report_failure(%{reported: true}, _reason), do: :ok
+
   defp report_failure(%{phase: :open, handshake: nil} = state, reason),
     do: send(state.owner, {:teals_error, state.socket, reason})
 
@@ -775,6 +816,8 @@ defmodule Teals.Connection do
 
     %{state | tcp: nil, writer: nil}
   end
+
+  defp send_pending?(nil), do: false
 
   defp send_pending?(tcp) do
     match?({:ok, [send_pend: pending]} when pending > 0, :inet.getstat(tcp, [:send_pend]))

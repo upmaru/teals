@@ -30,7 +30,16 @@ mise run check
 Developing this library builds the NIF from source. Building fetches the
 locked Rust crates from crates.io unless they are already in your Cargo cache.
 The tests also build a Go TLS client from `test/go_client`, which uses only
-Go's standard library; `mix test --exclude go` skips its cases.
+Go's standard library; `mix test --exclude go` skips its cases. Tests that
+drive the `incus` or Docker CLI, each with scratch configuration in a temporary
+directory, run only when that CLI is on the `PATH`.
+
+The load tests are excluded from `mise run check`; `mise run load` runs them
+alone. They hold `TEALS_LOAD_CONNECTIONS` connections (default 1000) to
+measure memory per connection, make that many handshakes with each server key
+type, and run mixed exchanges for `TEALS_LOAD_SECONDS` (default 30). The Go
+client opens as many sockets as the server, so the file descriptor limit
+(`ulimit -n`) must allow both.
 
 ## License
 
