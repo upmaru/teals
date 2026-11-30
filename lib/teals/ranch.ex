@@ -13,7 +13,13 @@ if Code.ensure_loaded?(:ranch_transport) do
 
         :ranch.start_listener(:api, Teals.Ranch,
           %{socket_opts: [port: 8443, config: config]},
-          :cowboy_clear, %{env: %{dispatch: dispatch}})
+          :cowboy_clear, %{
+            env: %{dispatch: dispatch},
+            stream_handlers: [Teals.Cowboy.StreamHandler, :cowboy_stream_h]
+          })
+
+    Under Cowboy, `Teals.Cowboy.StreamHandler` makes the client certificate
+    readable through `:cowboy_req.cert/1` and `Plug.Conn.get_peer_data/1`.
 
     A Unix domain listener takes `ip: {:local, path}` and `port: 0`.
 
@@ -92,9 +98,27 @@ if Code.ensure_loaded?(:ranch_transport) do
            do: {:ok, %Accepted{tcp: socket, config: config}}
     end
 
+    # The calling process, Cowboy's connection process under Cowboy, keeps the
+    # socket and the accepted certificate for Teals.Cowboy.StreamHandler.
     @impl true
-    def handshake(%Accepted{tcp: tcp, config: config}, timeout),
-      do: Teals.handshake(tcp, config, timeout)
+    def handshake(%Accepted{tcp: tcp, config: config}, timeout) do
+      with {:ok, socket} <- Teals.handshake(tcp, config, timeout) do
+        cert =
+          case Teals.peercert(socket) do
+            {:ok, der} -> der
+            {:error, _} -> :undefined
+          end
+
+        Process.put(__MODULE__, {socket, cert})
+        {:ok, socket}
+      end
+    end
+
+    @doc false
+    # The socket and client certificate (DER, or :undefined) of the last
+    # handshake in this process, or nil.
+    @spec connection() :: {Socket.t(), binary() | :undefined} | nil
+    def connection, do: Process.get(__MODULE__)
 
     @impl true
     def handshake(socket, [], timeout), do: handshake(socket, timeout)

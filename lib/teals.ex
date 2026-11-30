@@ -8,8 +8,9 @@ defmodule Teals do
   on an accepted TCP socket, passive `recv/3` and active mode, `send/2` from
   any process, half-close with `shutdown/2`, `controlling_process/2` and
   bounded `close/1`, `half_close: false` for sockets that should end on the
-  peer's `close_notify`, and the Ranch transport `Teals.Ranch`; the Cowboy
-  stream handler follows.
+  peer's `close_notify`, the Ranch transport `Teals.Ranch`, and
+  `Teals.Cowboy.StreamHandler`, which gives Cowboy and Plug the client
+  certificate and ends WebSockets on the peer's `close_notify`.
 
   ## Connections
 
