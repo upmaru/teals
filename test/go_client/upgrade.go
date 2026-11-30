@@ -14,8 +14,34 @@ import (
 // early decides when the n bytes and close_notify go: "" after the 101
 // response has been read; "separate" right after the request, before the
 // response, in their own TCP writes; "together" in the request's TCP write.
-func (c *client) upgrade(path string, n int64, early string) error {
-	request := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: raw\r\n\r\n", path)
+//
+// With websocket the request asks for a WebSocket instead, and with
+// readfirst the client reads the whole reply after the 101 and only then
+// sends n bytes and close_notify, which the server may no longer read.
+func (c *client) upgrade(path string, n int64, early string, websocket, readfirst bool) error {
+	protocol := "Upgrade: raw\r\n"
+	if websocket {
+		protocol = "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+	}
+	request := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n%s\r\n", path, protocol)
+
+	switch {
+	case readfirst && early == "":
+		if _, err := c.tls.Write([]byte(request)); err != nil {
+			return err
+		}
+		if err := c.readHead(); err != nil {
+			return err
+		}
+		c.readToEnd()
+		// The server may have closed TCP by now.
+		if err := c.write(n); err == nil {
+			_ = c.tls.CloseWrite()
+		}
+		return nil
+	case readfirst:
+		return fmt.Errorf("readfirst with early %q", early)
+	}
 
 	switch early {
 	case "":
