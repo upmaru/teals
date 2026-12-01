@@ -7,7 +7,11 @@ defmodule Teals.GatewayTest do
   # Teals.Test.Docker. The raw takeover's client is Go's crypto/tls
   # (test/go_client, case "upgrade"), which reads after its own
   # close_notify; the others are OTP's client and the Docker CLI.
-  use ExUnit.Case, async: true
+  #
+  # Not async: its burst of traffic, and the Go build, starved timing-bound
+  # tests run beside it on CI runners (a 500 ms send_timeout, a handshake in
+  # a fresh ASan VM), so it runs after them, alone.
+  use ExUnit.Case, async: false
 
   alias Teals.Test.Docker
 
