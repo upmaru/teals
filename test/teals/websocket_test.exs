@@ -18,7 +18,8 @@ defmodule Teals.WebSocketTest do
 
   defmodule Upgrade do
     # A Plug that reports the upgrade request's certificate and upgrades to
-    # Handler; the path's last segment is the handler's mode.
+    # Handler; the path's last segment is the handler's mode. With :held it
+    # first waits until the connection has read the client's close_notify.
     @behaviour Plug
 
     @impl true
@@ -28,6 +29,7 @@ defmodule Teals.WebSocketTest do
     def call(conn, %{test: test}) do
       send(test, {:peer_cert, Plug.Conn.get_peer_data(conn).ssl_cert})
       mode = String.to_existing_atom(List.last(conn.path_info))
+      if mode == :held, do: await_read_eof(conn)
       state = %{test: test, mode: mode, count: 0}
 
       Plug.Conn.upgrade_adapter(
@@ -36,11 +38,23 @@ defmodule Teals.WebSocketTest do
         {Teals.WebSocketTest.Handler, state, %{idle_timeout: :infinity}}
       )
     end
+
+    # Teals.Ranch keeps the socket in Cowboy's connection process; its
+    # connection process records read EOF in its state.
+    defp await_read_eof(%{adapter: {_, %{pid: pid}}} = conn) do
+      {:dictionary, dictionary} = Process.info(pid, :dictionary)
+      {%Teals.Socket{pid: connection}, _cert} = dictionary[Teals.Ranch]
+
+      unless :sys.get_state(connection).read == :read_closed do
+        Process.sleep(10)
+        await_read_eof(conn)
+      end
+    end
   end
 
   defmodule Handler do
-    # :echo echoes each frame; :pause echoes too, pausing input after the
-    # 50th frame and resuming 300 ms later; :close closes at once.
+    # :echo and :held echo each frame; :pause echoes too, pausing input after
+    # the 50th frame until the test sends :resume; :close closes at once.
     @pause_at 50
 
     def websocket_init(%{mode: :close} = state), do: {[{:close, 1000, "bye"}], state}
@@ -54,8 +68,7 @@ defmodule Teals.WebSocketTest do
       state = %{state | count: state.count + 1}
 
       if state.mode == :pause and state.count == @pause_at do
-        send(state.test, {:paused, state.count})
-        Process.send_after(self(), :resume, 300)
+        send(state.test, {:paused, self()})
         {[{kind, data}, {:active, false}], state}
       else
         {[{kind, data}], state}
@@ -187,19 +200,26 @@ defmodule Teals.WebSocketTest do
   end
 
   # Reads n server frames; returns them as {opcode, payload}.
-  defp frames(tls, n, buffer, acc \\ [])
-  defp frames(_tls, 0, _buffer, acc), do: Enum.reverse(acc)
+  defp frames(tls, n, buffer), do: tls |> take(n, buffer, []) |> elem(0)
 
-  defp frames(tls, n, buffer, acc) do
+  # Reads n server frames; returns them and the bytes read after them.
+  defp take(_tls, 0, buffer, acc), do: {Enum.reverse(acc), buffer}
+
+  defp take(tls, n, buffer, acc) do
     case parse(buffer) do
       {:ok, frame, rest} ->
-        frames(tls, n - 1, rest, [frame | acc])
+        take(tls, n - 1, rest, [frame | acc])
 
       :more ->
         {:ok, data} = :ssl.recv(tls, 0, 5000)
-        frames(tls, n, buffer <> data, acc)
+        take(tls, n, buffer <> data, acc)
     end
   end
+
+  # Sends frames from another process, as the reader may need to read the
+  # echoes before all have gone.
+  defp send_frames(tls, frames),
+    do: Task.async(fn -> for {op, data} <- frames, do: :ok = :ssl.send(tls, frame(op, data)) end)
 
   defp parse(
          <<_fin::1, _::3, opcode::4, 0::1, 126::7, size::16, payload::binary-size(size),
@@ -224,7 +244,7 @@ defmodule Teals.WebSocketTest do
   @text 1
   @binary 2
 
-  test "frames both ways keep their order across a pause and a resume" do
+  test "frames both ways keep their order, and wait while input is paused" do
     port = listen()
     {tls, rest} = open(port, :pause)
 
@@ -235,15 +255,20 @@ defmodule Teals.WebSocketTest do
           else: {@text, "frame #{i}"}
       end
 
-    # Sent from another process while this one reads the echoes.
-    sender =
-      Task.async(fn -> for {op, data} <- sent, do: :ok = :ssl.send(tls, frame(op, data)) end)
-
-    assert frames(tls, 200, rest) == sent
+    {first, later} = Enum.split(sent, 50)
+    sender = send_frames(tls, first)
+    assert take(tls, 50, rest, []) == {first, ""}
     Task.await(sender)
-    assert_received {:paused, 50}
-    assert_received {:resumed, count}
-    assert count >= 50
+    assert_receive {:paused, handler}, 5000
+
+    # Paused after the 50th frame: none of the later frames is echoed.
+    sender = send_frames(tls, later)
+    assert :ssl.recv(tls, 0, 500) == {:error, :timeout}
+
+    send(handler, :resume)
+    assert_receive {:resumed, 50}, 5000
+    assert frames(tls, 150, "") == later
+    Task.await(sender)
   end
 
   test "the upgrade request through Plug reports the client certificate" do
@@ -279,18 +304,18 @@ defmodule Teals.WebSocketTest do
     refute_received {:websocket_info, _}
   end
 
-  # The request and close_notify share a TCP write, so read EOF reaches
-  # Cowboy's process before the switch. The stream handler's half_close:
-  # false then ends writing at once, Cowboy's 101 response fails to send and
-  # Cowboy ends the connection: no WebSocket starts, as on :ssl, where Cowboy
-  # ends the connection on the closed message.
-  test "close_notify in the upgrade request's write: the connection closes, no WebSocket starts",
-       ctx do
+  # The request and close_notify share a TCP write, and the Plug upgrades
+  # only once the connection has read close_notify, so read EOF comes before
+  # the switch. The stream handler's half_close: false then ends writing at
+  # once, Cowboy's 101 response fails to send and Cowboy ends the
+  # connection: no WebSocket starts, as on :ssl, where Cowboy ends the
+  # connection on the closed message.
+  test "close_notify before the switch: the connection closes, no WebSocket starts", ctx do
     port = listen()
 
     args =
       ["-addr", "127.0.0.1:#{port}", "-ca", Path.join(@identity, "cert.pem")] ++
-        ["-case", "upgrade", "-path", "/ws/echo", "-websocket", "-early", "together"]
+        ["-case", "upgrade", "-path", "/ws/held", "-websocket", "-early", "together"]
 
     {output, status} = System.cmd(ctx.client, args, stderr_to_stdout: true)
     assert {status, output} == {1, "error: reading the response head: EOF (\"\")\n"}
