@@ -95,7 +95,11 @@ defmodule Teals.GatewayTest do
       receive do: ({:DOWN, ^monitor, _, _, _} -> exit(:normal))
     end
 
+    # Waits for the test's :go before reading, so other traffic can run
+    # while the session is certainly open.
     defp relay(socket, transport, buffer, test) do
+      send(test, {:relay, self()})
+      receive do: (:go -> :ok)
       send(test, {:raw_received, read(socket, transport, add(stream(), buffer))})
       send(test, {:raw_sent, reply(socket, transport, 1024 * 1024, stream())})
       transport.close(socket)
@@ -157,6 +161,7 @@ defmodule Teals.GatewayTest do
 
     test = self()
     ref = make_ref()
+    table = Docker.table(test)
 
     dispatch =
       :cowboy_router.compile([
@@ -165,7 +170,7 @@ defmodule Teals.GatewayTest do
            {"/http", Http, []},
            {"/ws", Plug.Cowboy.Handler, {Upgrade, %{test: test}}},
            {"/raw", Raw, test},
-           {:_, Docker.Engine, Docker.table(test)}
+           {:_, Docker.Engine, table}
          ]}
       ])
 
@@ -182,7 +187,7 @@ defmodule Teals.GatewayTest do
       )
 
     on_exit(fn -> :ranch.stop_listener(ref) end)
-    %{port: :ranch.get_port(ref)}
+    %{port: :ranch.get_port(ref), table: table}
   end
 
   defp connect(port, opts) do
@@ -301,10 +306,12 @@ defmodule Teals.GatewayTest do
     websocket = upgrade(ctx.port, "/ws")
     assert echo(websocket, "before") == "before"
 
-    http = http(ctx.port, 4, 25)
+    # The raw session is taken over and held open while the rest runs.
     raw = Task.async(fn -> go_raw(ctx, @mib) end)
+    assert_receive {:relay, relay}, 10_000
+    http = http(ctx.port, 4, 25)
 
-    # The WebSocket carries frames while the others run.
+    # The WebSocket carries frames while the HTTP requests run.
     for i <- 1..20, do: assert(echo(websocket, "frame #{i}") == "frame #{i}")
 
     # Each connection's requests are answered, all by one connection process.
@@ -315,6 +322,7 @@ defmodule Teals.GatewayTest do
 
     # The raw takeover's data arrives up to read EOF, and its reply after
     # read EOF reaches the client with close_notify and a FIN.
+    send(relay, :go)
     result = Task.await(raw, 30_000)
     assert_receive {:raw_received, received}, 5000
     assert_receive {:raw_sent, sent}, 5000
@@ -339,6 +347,8 @@ defmodule Teals.GatewayTest do
 
       raw = upgrade(port, "/raw", opts)
       assert_received {:cert, :raw, ^cert}
+      assert_receive {:relay, relay}, 5000
+      send(relay, :go)
       {:ok, _} = Task.start(fn -> :ssl.close(raw) end)
       assert_receive {:raw_received, {0, _}}, 5000
     end
@@ -349,13 +359,24 @@ defmodule Teals.GatewayTest do
   test "the Docker CLI's exec -i among HTTP and WebSocket traffic", ctx do
     env = Docker.env(ctx.port, ctx.tmp_dir, @identity, @client)
     websocket = upgrade(ctx.port, "/ws")
-    http = http(ctx.port, 2, 50)
-
     input = :crypto.strong_rand_bytes(256 * 1024)
-    assert {0, output, _} = Docker.run(env, ctx.tmp_dir, ["exec", "-i", "c", "cat"], input)
-    assert output == input <> Docker.done(input)
 
+    # The CLI's hijacked session is held open while the rest runs.
+    :ets.insert(ctx.table, {:hold, self()})
+
+    docker =
+      Task.async(fn -> Docker.run(env, ctx.tmp_dir, ["exec", "-i", "c", "cat"], input) end)
+
+    assert_receive {:session, session}, 30_000
+    http = http(ctx.port, 2, 50)
+    for i <- 1..20, do: assert(echo(websocket, "frame #{i}") == "frame #{i}")
     for replies <- Task.await_many(http, 15_000), do: assert(length(replies) == 50)
+
+    send(session, :go)
+    assert {0, output, _} = Task.await(docker, 60_000)
+    assert output == input <> Docker.done(input)
+    refute_received {:unknown, _, _}
+
     assert echo(websocket, "after") == "after"
     close_websocket(websocket)
   end

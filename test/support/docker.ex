@@ -148,6 +148,7 @@ defmodule Teals.Test.Docker do
     end
 
     defp run(socket, transport, buffer, session) do
+      hold(session.table)
       hash = :crypto.hash_init(:sha256)
       state = echo(socket, transport, buffer, {0, hash})
       {state, eof} = read(socket, transport, state, session.stdin)
@@ -172,6 +173,20 @@ defmodule Teals.Test.Docker do
       :ok = frame(socket, transport, line)
       transport.close(socket)
       :ets.insert(session.table, {{:finished, session.id}, true})
+    end
+
+    # With {:hold, test} in the table, reports the session to the test and
+    # waits for its :go before reading, so other traffic can run while the
+    # session is certainly open.
+    defp hold(table) do
+      case :ets.lookup(table, :hold) do
+        [{:hold, test}] ->
+          send(test, {:session, self()})
+          receive do: (:go -> :ok)
+
+        [] ->
+          :ok
+      end
     end
 
     # Reads to read EOF, echoing; without stdin, waits up to 2 s for it.
