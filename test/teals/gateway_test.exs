@@ -117,12 +117,17 @@ defmodule Teals.GatewayTest do
       end
     end
 
+    # A client that closed without reading, as OTP's does in the certificate
+    # test, ends the reply with the send's error.
     defp reply(_socket, _transport, 0, acc), do: digest(acc)
 
     defp reply(socket, transport, size, acc) do
       data = :crypto.strong_rand_bytes(min(size, 64 * 1024))
-      :ok = transport.send(socket, data)
-      reply(socket, transport, size - byte_size(data), add(acc, data))
+
+      case transport.send(socket, data) do
+        :ok -> reply(socket, transport, size - byte_size(data), add(acc, data))
+        {:error, reason} -> {reason, digest(acc)}
+      end
     end
 
     defp stream, do: {0, :crypto.hash_init(:sha256)}
