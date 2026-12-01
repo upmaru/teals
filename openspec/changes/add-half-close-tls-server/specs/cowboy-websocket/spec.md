@@ -35,8 +35,10 @@ handler SHALL NOT receive `{:teals_read_closed, socket}`.
 
 #### Scenario: close_notify before the takeover
 
-- **WHEN** the client sends `close_notify` right after its upgrade request
-- **THEN** the WebSocket ends as `{:error, :closed}` once Cowboy takes over
+- **WHEN** the client sends `close_notify` with its upgrade request, so that it
+  arrives before the switch
+- **THEN** the connection closes without starting the WebSocket handler, since
+  writing ends with `half_close: false` and Cowboy cannot send its 101 response
 
 #### Scenario: Stream handler not configured
 

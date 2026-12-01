@@ -139,6 +139,8 @@ func main() {
 	duration := flag.Duration("duration", 0, "churn: stop starting connections after this long")
 	modes := flag.String("modes", "e", "churn: exchanges to cycle through (see fleet.go)")
 	path := flag.String("path", "/raw", "upgrade: the path to ask an upgrade of")
+	websocket := flag.Bool("websocket", false, "upgrade: ask for a WebSocket instead of a raw stream")
+	readfirst := flag.Bool("readfirst", false, "upgrade: read the whole reply before sending data and close_notify")
 	early := flag.String("early", "", "upgrade: send data and close_notify before the 101 response, \"separate\" or \"together\" with the request (see upgrade.go)")
 	flag.Parse()
 
@@ -178,7 +180,7 @@ func main() {
 	case "corrupt":
 		err = c.corrupt(*send, *corrupt, *batch)
 	case "upgrade":
-		err = c.upgrade(*path, *send, *early)
+		err = c.upgrade(*path, *send, *early, *websocket, *readfirst)
 	default:
 		err = fmt.Errorf("unknown case %q", *name)
 	}
