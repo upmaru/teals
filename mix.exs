@@ -10,6 +10,7 @@ defmodule Teals.MixProject do
       version: @version,
       elixir: "~> 1.19",
       start_permanent: false,
+      elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
       description:
         "TLS 1.3 server sockets with half-close, for Ranch and Cowboy, backed by rustls",
@@ -43,6 +44,10 @@ defmodule Teals.MixProject do
       extras: ["README.md", "CHANGELOG.md"]
     ]
   end
+
+  # Test helpers shared between test modules.
+  defp elixirc_paths(env) when env in [:test, :asan], do: ["lib", "test/support"]
+  defp elixirc_paths(_env), do: ["lib"]
 
   # Ranges, not exact pins: consumers resolve exact versions in their own
   # lockfiles.
