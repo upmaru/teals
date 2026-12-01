@@ -393,15 +393,17 @@ defmodule Teals.ConnectionTest do
 
     test "send_timeout counts from the last progress, not from the start", ctx do
       {socket, tls} = open(ctx)
-      assert Teals.setopts(socket, send_timeout: 500) == :ok
-      payload = :crypto.strong_rand_bytes(8 * 1024 * 1024)
+      # A whole second: slow CI runners (ASan on macOS) have stalled the
+      # reader for over 500 ms.
+      assert Teals.setopts(socket, send_timeout: 1000) == :ok
+      payload = :crypto.strong_rand_bytes(16 * 1024 * 1024)
       started = System.monotonic_time(:millisecond)
       sender = Task.async(fn -> Teals.send(socket, payload) end)
 
-      # 256 KiB every 50 ms: the send takes over a second, and never pauses
-      # for 500 ms.
+      # 256 KiB every 50 ms: the send takes over three seconds, and never
+      # pauses for one.
       received =
-        for _ <- 1..32 do
+        for _ <- 1..64 do
           Process.sleep(50)
           {:ok, data} = :ssl.recv(tls, 256 * 1024, 5000)
           data
@@ -409,7 +411,7 @@ defmodule Teals.ConnectionTest do
 
       assert Task.await(sender, 5000) == :ok
       assert IO.iodata_to_binary(received) == payload
-      assert System.monotonic_time(:millisecond) - started > 1000
+      assert System.monotonic_time(:millisecond) - started > 2000
     end
 
     test "a waiting send keeps the send_timeout it started with", ctx do
