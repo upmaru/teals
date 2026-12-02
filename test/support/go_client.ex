@@ -9,6 +9,24 @@ defmodule Teals.Test.GoClient do
 
   @source Path.expand("../go_client", __DIR__)
 
+  @doc """
+  Builds the client unless the run leaves out the tests tagged `:go`
+  (`--exclude go`, or `--only` without `:go`) or Go is not installed;
+  `mix test` has applied those options to `config`. It applies `file:line`
+  filters only later. A Go test that runs anyway gets the client from
+  binary/0, which builds it then, or fails for want of Go.
+  """
+  def build_for_run!(config) do
+    tagged? = fn filters, tag ->
+      Enum.any?(List.wrap(filters), &(&1 == tag or match?({^tag, _}, &1)))
+    end
+
+    excluded? = tagged?.(config[:exclude], :go) or tagged?.(config[:exclude], :test)
+    wanted? = tagged?.(config[:include], :go) or not excluded?
+    if wanted? and System.find_executable("go"), do: build!()
+    :ok
+  end
+
   @doc "Builds the client; returns the path of its binary."
   def build! do
     go = System.find_executable("go") || raise "go not found: run the tests through mise"
@@ -28,6 +46,17 @@ defmodule Teals.Test.GoClient do
     binary
   end
 
-  @doc "The binary built by build!/0."
-  def binary, do: :persistent_term.get(__MODULE__)
+  @doc "The client's binary, built now if build_for_run!/1 did not build it."
+  def binary do
+    case :persistent_term.get(__MODULE__, nil) do
+      nil ->
+        # One build even when several modules ask at once.
+        :global.trans({__MODULE__, :build}, fn ->
+          :persistent_term.get(__MODULE__, nil) || build!()
+        end)
+
+      binary ->
+        binary
+    end
+  end
 end

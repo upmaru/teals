@@ -346,8 +346,9 @@ defmodule Teals.ConnectionTest do
   # client reads ahead on its own, and the kernel grows the client's receive
   # buffer while data arrives, so a close sometimes found everything sent and
   # returned at once (on CI too, where the test waited a fixed 300 ms).
-  defp hold_writer(socket) do
-    wait_until(fn -> queued(socket) >= 512 * 1024 end)
+  defp hold_writer(socket, sender) do
+    wait_until(fn -> queued(socket) >= 512 * 1024 or not Process.alive?(sender.pid) end)
+    assert Process.alive?(sender.pid), "the send ended before the writer could be held"
     true = :erlang.suspend_process(:sys.get_state(socket.pid).writer)
     # No acknowledgement lowers it now; the waiting send refills it.
     wait_until(fn -> queued(socket) >= 512 * 1024 end)
@@ -672,7 +673,7 @@ defmodule Teals.ConnectionTest do
       sender =
         Task.async(fn -> Teals.send(socket, :crypto.strong_rand_bytes(32 * 1024 * 1024)) end)
 
-      hold_writer(socket)
+      hold_writer(socket, sender)
 
       started = System.monotonic_time(:millisecond)
       assert Teals.close(socket) == :ok
@@ -1148,10 +1149,19 @@ defmodule Teals.ConnectionTest do
     end
   end
 
-  defp wait_until(check) do
-    unless check.() do
-      Process.sleep(1)
-      wait_until(check)
+  # Polls `check` until it holds; fails after five seconds rather than leaving
+  # the test to ExUnit's timeout.
+  defp wait_until(check, deadline \\ System.monotonic_time(:millisecond) + 5000) do
+    cond do
+      check.() ->
+        :ok
+
+      System.monotonic_time(:millisecond) > deadline ->
+        flunk("the condition did not hold within 5 s")
+
+      true ->
+        Process.sleep(1)
+        wait_until(check, deadline)
     end
   end
 
@@ -1227,7 +1237,7 @@ defmodule Teals.ConnectionTest do
       sender =
         Task.async(fn -> Teals.send(socket, :crypto.strong_rand_bytes(32 * 1024 * 1024)) end)
 
-      hold_writer(socket)
+      hold_writer(socket, sender)
 
       started = System.monotonic_time(:millisecond)
       Process.exit(owner, :kill)
