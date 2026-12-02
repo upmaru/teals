@@ -6,14 +6,16 @@ defmodule Teals.LoadTest do
   #
   # Excluded by default: `mise run load` runs them alone, sized by
   # TEALS_LOAD_CONNECTIONS (default 1000) and TEALS_LOAD_SECONDS (default 30).
-  # The measurements are printed; the assertions hold them to generous bounds.
+  # The measurements are printed; the assertions hold them to generous bounds,
+  # and long schedules to none on hosts of four cores or more.
   use ExUnit.Case, async: false
+
+  alias Teals.Test.GoClient
 
   @moduletag :load
   @moduletag timeout: :infinity
 
   @fixtures Path.expand("../fixtures", __DIR__)
-  @source Path.expand("../go_client", __DIR__)
   @kib 1024
   @mib 1024 * 1024
 
@@ -23,18 +25,7 @@ defmodule Teals.LoadTest do
   @refused 3
 
   setup_all do
-    go = System.find_executable("go") || flunk("go not found: run the tests through mise")
-    binary = Path.join([Mix.Project.build_path(), "go_client", "teals-go-client"])
-
-    {output, status} =
-      System.cmd(go, ["build", "-o", binary, "."],
-        cd: @source,
-        env: [{"GOTOOLCHAIN", "local"}, {"CGO_ENABLED", "0"}],
-        stderr_to_stdout: true
-      )
-
-    if status != 0, do: flunk("go build failed:\n" <> output)
-    %{client: binary}
+    %{client: GoClient.binary()}
   end
 
   defp connections, do: env_integer("TEALS_LOAD_CONNECTIONS", 1000)
@@ -309,6 +300,21 @@ defmodule Teals.LoadTest do
   defp restore_monitor(:undefined), do: :erlang.system_monitor(:undefined)
   defp restore_monitor({pid, opts}), do: :erlang.system_monitor(pid, opts)
 
+  # A long schedule is measured in wall time, so it holds teals to bounded
+  # work on normal schedulers only where the OS leaves the schedulers running.
+  # With fewer than four cores, shared by the VM's schedulers and the Go
+  # client's threads, it does not: on CI's three-core macOS runner the long
+  # run saw a 118 ms slice in a port's input, which runs no teals code, and a
+  # 106 ms one in a gen_server, and a VM starved of CPU gives even idle system
+  # processes slices of hundreds of milliseconds. There the long schedules
+  # are printed and not asserted.
+  defp latency_bound? do
+    case :erlang.system_info(:logical_processors) do
+      cores when is_integer(cores) -> cores >= 4
+      :unknown -> true
+    end
+  end
+
   defp long_schedules(acc \\ []) do
     receive do
       {:monitor, who, :long_schedule, info} -> long_schedules([{who, info} | acc])
@@ -401,7 +407,7 @@ defmodule Teals.LoadTest do
       assert done.processes == before.processes
       assert done.ports == before.ports
       # Nothing held a normal scheduler that long.
-      assert slow == []
+      if latency_bound?(), do: assert(slow == [])
     end
   end
 
@@ -456,7 +462,7 @@ defmodule Teals.LoadTest do
     assert done.beam - warm.beam < 8 * @mib
     if warm.native, do: assert(done.native - warm.native < @mib)
     assert done.rss - warm.rss < max(64 * @mib, div(warm.rss, 2))
-    assert slow == []
+    if latency_bound?(), do: assert(slow == [])
   end
 
   defp sample_rss(peak) do
