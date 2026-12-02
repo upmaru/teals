@@ -8,6 +8,7 @@ defmodule Teals.ConnectionTest do
   @moduletag :capture_log
 
   alias Teals.Socket
+  alias Teals.Test.Freezes
 
   @fixtures Path.expand("../fixtures", __DIR__)
 
@@ -152,7 +153,8 @@ defmodule Teals.ConnectionTest do
 
       started = System.monotonic_time(:millisecond)
       assert Teals.handshake(tcp, config(), 200) == {:error, :timeout}
-      assert (System.monotonic_time(:millisecond) - started) in 200..1000
+      assert System.monotonic_time(:millisecond) - started >= 200
+      assert Freezes.running_since(started) <= 1000
       assert read_to_close(raw) == ""
     end
 
@@ -288,7 +290,68 @@ defmodule Teals.ConnectionTest do
     end
   end
 
+  # Sends 16 MiB with `send_timeout` to a peer that reads 256 KiB every 50 ms:
+  # the send lasts over three seconds and makes progress far more often than
+  # the timeout. A runner that freezes the VM for most of a timeout (CI's
+  # macOS runners have) times the send out rightly; the peer then sees a gap
+  # of at least half the timeout between two reads, and such an attempt,
+  # which proves nothing, is repeated, up to `attempts` in all.
+  defp paced_send(ctx, send_timeout, attempts) do
+    {socket, tls} = open(ctx)
+    assert Teals.setopts(socket, send_timeout: send_timeout) == :ok
+    payload = :crypto.strong_rand_bytes(16 * 1024 * 1024)
+    started = System.monotonic_time(:millisecond)
+    sender = Task.async(fn -> Teals.send(socket, payload) end)
+    {received, reads} = paced_reads(tls, 64, [], [started])
+
+    gap =
+      reads |> Enum.chunk_every(2, 1, :discard) |> Enum.map(fn [b, a] -> b - a end) |> Enum.max()
+
+    case Task.await(sender, 5000) do
+      :ok ->
+        assert IO.iodata_to_binary(received) == payload
+        assert System.monotonic_time(:millisecond) - started > 2 * send_timeout
+        :ok
+
+      {:error, :timeout} when gap >= div(send_timeout, 2) and attempts > 1 ->
+        Teals.close(socket)
+        paced_send(ctx, send_timeout, attempts - 1)
+
+      result ->
+        flunk("send returned #{inspect(result)}; the peer's longest gap between reads: #{gap} ms")
+    end
+  end
+
+  # Reads up to `count` blocks of 256 KiB, 50 ms apart, until one times out;
+  # returns the data and the times of the reads, newest first.
+  defp paced_reads(_tls, 0, data, reads), do: {Enum.reverse(data), reads}
+
+  defp paced_reads(tls, count, data, reads) do
+    Process.sleep(50)
+
+    case :ssl.recv(tls, 256 * 1024, 5000) do
+      {:ok, block} ->
+        paced_reads(tls, count - 1, [block | data], [System.monotonic_time(:millisecond) | reads])
+
+      {:error, _} ->
+        {Enum.reverse(data), reads}
+    end
+  end
+
   defp queued(socket), do: :sys.get_state(socket.pid).queued
+
+  # Once a send has reached the connection, holds its writer, as a peer that
+  # has stopped reading holds it in a blocked send, so that closing has data
+  # it cannot send. Waiting for TCP itself to stop proved unreliable: the OTP
+  # client reads ahead on its own, and the kernel grows the client's receive
+  # buffer while data arrives, so a close sometimes found everything sent and
+  # returned at once (on CI too, where the test waited a fixed 300 ms).
+  defp hold_writer(socket) do
+    wait_until(fn -> queued(socket) >= 512 * 1024 end)
+    true = :erlang.suspend_process(:sys.get_state(socket.pid).writer)
+    # No acknowledgement lowers it now; the waiting send refills it.
+    wait_until(fn -> queued(socket) >= 512 * 1024 end)
+  end
 
   defp wait_for_sends(socket, count, tries \\ 500) do
     cond do
@@ -392,26 +455,7 @@ defmodule Teals.ConnectionTest do
     end
 
     test "send_timeout counts from the last progress, not from the start", ctx do
-      {socket, tls} = open(ctx)
-      # A whole second: slow CI runners (ASan on macOS) have stalled the
-      # reader for over 500 ms.
-      assert Teals.setopts(socket, send_timeout: 1000) == :ok
-      payload = :crypto.strong_rand_bytes(16 * 1024 * 1024)
-      started = System.monotonic_time(:millisecond)
-      sender = Task.async(fn -> Teals.send(socket, payload) end)
-
-      # 256 KiB every 50 ms: the send takes over three seconds, and never
-      # pauses for one.
-      received =
-        for _ <- 1..64 do
-          Process.sleep(50)
-          {:ok, data} = :ssl.recv(tls, 256 * 1024, 5000)
-          data
-        end
-
-      assert Task.await(sender, 5000) == :ok
-      assert IO.iodata_to_binary(received) == payload
-      assert System.monotonic_time(:millisecond) - started > 2000
+      assert paced_send(ctx, 1000, 3) == :ok
     end
 
     test "a waiting send keeps the send_timeout it started with", ctx do
@@ -628,11 +672,12 @@ defmodule Teals.ConnectionTest do
       sender =
         Task.async(fn -> Teals.send(socket, :crypto.strong_rand_bytes(32 * 1024 * 1024)) end)
 
-      assert Task.yield(sender, 300) == nil
+      hold_writer(socket)
 
       started = System.monotonic_time(:millisecond)
       assert Teals.close(socket) == :ok
-      assert (System.monotonic_time(:millisecond) - started) in 300..1000
+      assert System.monotonic_time(:millisecond) - started >= 300
+      assert Freezes.running_since(started) <= 1000
       assert Task.await(sender) == {:error, :closed}
       assert_receive {:DOWN, ^ref, :process, _, :normal}, 1000
       assert {:error, _} = drain(tls)
@@ -1182,12 +1227,13 @@ defmodule Teals.ConnectionTest do
       sender =
         Task.async(fn -> Teals.send(socket, :crypto.strong_rand_bytes(32 * 1024 * 1024)) end)
 
-      assert Task.yield(sender, 300) == nil
+      hold_writer(socket)
 
       started = System.monotonic_time(:millisecond)
       Process.exit(owner, :kill)
       assert_receive {:DOWN, ^ref, :process, _, :normal}, 2000
-      assert (System.monotonic_time(:millisecond) - started) in 300..1000
+      assert System.monotonic_time(:millisecond) - started >= 300
+      assert Freezes.running_since(started) <= 1000
       assert Task.await(sender) == {:error, :closed}
       assert {:error, _} = drain(tls)
     end

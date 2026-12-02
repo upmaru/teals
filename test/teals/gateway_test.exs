@@ -8,19 +8,18 @@ defmodule Teals.GatewayTest do
   # (test/go_client, case "upgrade"), which reads after its own
   # close_notify; the others are OTP's client and the Docker CLI.
   #
-  # Not async: its burst of traffic, and the Go build, starved timing-bound
-  # tests run beside it on CI runners (a 500 ms send_timeout, a handshake in
-  # a fresh ASan VM), so it runs after them, alone.
+  # Not async: its burst of traffic starved timing-bound tests run beside it
+  # on CI runners (a 500 ms send_timeout, a handshake in a fresh ASan VM), so
+  # it runs after them, alone.
   use ExUnit.Case, async: false
 
-  alias Teals.Test.Docker
+  alias Teals.Test.{Docker, GoClient}
 
   @moduletag :go
   # Clients and Cowboy log closed connections.
   @moduletag :capture_log
 
   @fixtures Path.expand("../fixtures", __DIR__)
-  @source Path.expand("../go_client", __DIR__)
   @identity Path.join([@fixtures, "identity", "ec-p384"])
   @client Path.join([@fixtures, "client", "self-signed"])
   @mib 1024 * 1024
@@ -138,20 +137,7 @@ defmodule Teals.GatewayTest do
   setup_all do
     {:ok, _} = Application.ensure_all_started(:ssl)
     {:ok, _} = Application.ensure_all_started(:cowboy)
-    go = System.find_executable("go") || flunk("go not found: run the tests through mise")
-    # Its own path: other test modules build the same client concurrently.
-    binary = Path.join([Mix.Project.build_path(), "go_client", "gateway", "teals-go-client"])
-
-    # GOTOOLCHAIN=local: never download a toolchain.
-    {output, status} =
-      System.cmd(go, ["build", "-o", binary, "."],
-        cd: @source,
-        env: [{"GOTOOLCHAIN", "local"}, {"CGO_ENABLED", "0"}],
-        stderr_to_stdout: true
-      )
-
-    if status != 0, do: flunk("go build failed:\n" <> output)
-    %{client: binary}
+    %{client: GoClient.binary()}
   end
 
   # The gateway's listener; every test's traffic goes to one.

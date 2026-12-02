@@ -7,12 +7,13 @@ defmodule Teals.WebSocketTest do
   # checks that close_notify follows the server's Close frame.
   use ExUnit.Case, async: true
 
+  alias Teals.Test.GoClient
+
   @moduletag :go
   # Cowboy logs the close_notify that reaches it before a takeover.
   @moduletag :capture_log
 
   @fixtures Path.expand("../fixtures", __DIR__)
-  @source Path.expand("../go_client", __DIR__)
   @identity Path.join([@fixtures, "identity", "ec-p256"])
   @client Path.join([@fixtures, "identity", "ec-p384"])
 
@@ -96,20 +97,7 @@ defmodule Teals.WebSocketTest do
   setup_all do
     {:ok, _} = Application.ensure_all_started(:ssl)
     {:ok, _} = Application.ensure_all_started(:cowboy)
-    go = System.find_executable("go") || flunk("go not found: run the tests through mise")
-    # Its own path: other test modules build the same client concurrently.
-    binary = Path.join([Mix.Project.build_path(), "go_client", "websocket", "teals-go-client"])
-
-    # GOTOOLCHAIN=local: never download a toolchain.
-    {output, status} =
-      System.cmd(go, ["build", "-o", binary, "."],
-        cd: @source,
-        env: [{"GOTOOLCHAIN", "local"}, {"CGO_ENABLED", "0"}],
-        stderr_to_stdout: true
-      )
-
-    if status != 0, do: flunk("go build failed:\n" <> output)
-    %{client: binary}
+    %{client: GoClient.binary()}
   end
 
   # Starts a Cowboy listener, with the stream handler unless `handler` is
