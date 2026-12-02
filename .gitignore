@@ -13,6 +13,7 @@ teals-*.tar
 /native/teals_nif/target/
 /priv/native/
 /priv/asan/
+/priv/artifact/
 
 # Fuzzing outputs
 /native/teals_nif/core/fuzz/target/
