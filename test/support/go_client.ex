@@ -50,8 +50,9 @@ defmodule Teals.Test.GoClient do
   def binary do
     case :persistent_term.get(__MODULE__, nil) do
       nil ->
-        # One build even when several modules ask at once.
-        :global.trans({__MODULE__, :build}, fn ->
+        # One build even when several modules ask at once. The requester is
+        # the caller: callers naming the same requester share the lock.
+        :global.trans({__MODULE__, self()}, fn ->
           :persistent_term.get(__MODULE__, nil) || build!()
         end)
 
