@@ -349,9 +349,11 @@ defmodule Teals.ConnectionTest do
   defp hold_writer(socket, sender) do
     wait_until(fn -> queued(socket) >= 512 * 1024 or not Process.alive?(sender.pid) end)
     assert Process.alive?(sender.pid), "the send ended before the writer could be held"
-    true = :erlang.suspend_process(:sys.get_state(socket.pid).writer)
+    writer = :sys.get_state(socket.pid).writer
+    true = :erlang.suspend_process(writer)
     # No acknowledgement lowers it now; the waiting send refills it.
     wait_until(fn -> queued(socket) >= 512 * 1024 end)
+    writer
   end
 
   defp wait_for_sends(socket, count, tries \\ 500) do
@@ -562,40 +564,45 @@ defmodule Teals.ConnectionTest do
     test "shutdown(:write) sends close_notify after earlier sends, and reading goes on", ctx do
       {socket, tls} = open(ctx)
       size = 4 * 1024 * 1024
-      down = :crypto.strong_rand_bytes(size)
+      # Linux's loopback buffers can take a few MiB the peer never reads, so
+      # the send is larger and the writer is held: the send waits, and
+      # shutdown waits behind it.
+      down = :crypto.strong_rand_bytes(32 * 1024 * 1024)
       up = :crypto.strong_rand_bytes(size)
-
-      # The peer reads nothing yet, so the send waits and shutdown waits
-      # behind it.
       sender = Task.async(fn -> Teals.send(socket, down) end)
-      Process.sleep(100)
+      writer = hold_writer(socket, sender)
       closer = Task.async(fn -> Teals.shutdown(socket, :write) end)
+      wait_for_sends(socket, 2)
       assert Task.yield(closer, 200) == nil
 
       client =
         Task.async(fn ->
           :ok = :ssl.send(tls, up)
-          data = ssl_recv_all(tls, size)
+          data = ssl_recv_all(tls, byte_size(down))
           {data, :ssl.recv(tls, 0, 5000)}
         end)
 
       assert recv_all(socket, size) == up
-      assert Task.await(sender) == :ok
-      assert Task.await(closer) == :ok
-      assert Task.await(client, 10_000) == {down, {:error, :closed}}
+      true = :erlang.resume_process(writer)
+      assert Task.await(sender, 30_000) == :ok
+      assert Task.await(closer, 30_000) == :ok
+      assert Task.await(client, 30_000) == {down, {:error, :closed}}
       assert Teals.send(socket, "late") == {:error, :write_closed}
       assert Teals.shutdown(socket, :write) == :ok
     end
 
     test "a second shutdown(:write) also waits until close_notify is queued", ctx do
       {socket, tls} = open(ctx)
-      down = :crypto.strong_rand_bytes(4 * 1024 * 1024)
+      # Held as in the previous test, so both shutdowns wait behind the send.
+      down = :crypto.strong_rand_bytes(32 * 1024 * 1024)
       sender = Task.async(fn -> Teals.send(socket, down) end)
-      Process.sleep(100)
+      writer = hold_writer(socket, sender)
       first = Task.async(fn -> Teals.shutdown(socket, :write) end)
-      Process.sleep(100)
+      wait_for_sends(socket, 2)
       second = Task.async(fn -> Teals.shutdown(socket, :write) end)
+      wait_for_sends(socket, 3)
       assert Task.yield(second, 200) == nil
+      assert Task.yield(first, 0) == nil
 
       client =
         Task.async(fn ->
@@ -603,9 +610,10 @@ defmodule Teals.ConnectionTest do
           {data, :ssl.recv(tls, 0, 5000)}
         end)
 
-      assert Enum.map([sender, first, second], &Task.await/1) == [:ok, :ok, :ok]
+      true = :erlang.resume_process(writer)
+      assert Enum.map([sender, first, second], &Task.await(&1, 30_000)) == [:ok, :ok, :ok]
       # One close_notify, after the data.
-      assert Task.await(client, 10_000) == {down, {:error, :closed}}
+      assert Task.await(client, 30_000) == {down, {:error, :closed}}
     end
 
     test "after shutdown(:write) the TCP write side ends, and the peer's close_notify closes",
