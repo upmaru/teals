@@ -11,9 +11,43 @@ rely on half-close, such as the Docker CLI's attached streams and file
 transfer tunnels. teals keeps the write side open, and fits under Cowboy as a
 Ranch transport.
 
-**Status:** planning and project skeleton. Nothing is usable yet. The design,
-requirements and tasks are in
-[`openspec/changes/add-half-close-tls-server`](openspec/changes/add-half-close-tls-server).
+Only TLS 1.3 is offered. The design, requirements and tasks are in
+[`openspec/changes/add-half-close-tls-server`](https://github.com/upmaru/teals/tree/main/openspec/changes/add-half-close-tls-server).
+
+## Installation
+
+```elixir
+def deps do
+  [
+    {:teals, "~> 0.1"},
+    # For Teals.Ranch and Teals.Cowboy.StreamHandler:
+    {:cowboy, "~> 2.12"}
+  ]
+end
+```
+
+The NIF comes precompiled for `aarch64-apple-darwin`,
+`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (glibc 2.34 or
+later), downloaded from this repository's GitHub release and checked against
+the checksums in the Hex package. On other targets, or with `TEALS_BUILD=1`,
+it builds from source, which needs Rust 1.91 or later and the optional
+`{:rustler, "~> 0.38"}` dependency.
+
+## Usage
+
+```elixir
+{:ok, config} = Teals.config(certfile: "server.pem", keyfile: "key.pem")
+
+:ranch.start_listener(:api, Teals.Ranch,
+  %{socket_opts: [port: 8443, config: config]},
+  :cowboy_clear, %{
+    env: %{dispatch: dispatch},
+    stream_handlers: [Teals.Cowboy.StreamHandler, :cowboy_stream_h]
+  })
+```
+
+`Teals` documents the socket API, half-close and active mode; `Teals.Ranch`
+and `Teals.Cowboy.StreamHandler` document the listener side.
 
 ## Development
 
@@ -43,4 +77,4 @@ client opens as many sockets as the server, so the file descriptor limit
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0. See [LICENSE](https://github.com/upmaru/teals/blob/main/LICENSE) and [NOTICE](https://github.com/upmaru/teals/blob/main/NOTICE).

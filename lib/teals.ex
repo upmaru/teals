@@ -3,12 +3,11 @@ defmodule Teals do
   TLS 1.3 server sockets that keep the half-close TLS 1.3 allows, for Ranch
   and Cowboy, backed by rustls in a NIF.
 
-  The library is being built from the OpenSpec change
-  `add-half-close-tls-server`. So far it provides `config/1`, `handshake/3`
-  on an accepted TCP socket, passive `recv/3` and active mode, `send/2` from
-  any process, half-close with `shutdown/2`, `controlling_process/2` and
-  bounded `close/1`, `half_close: false` for sockets that should end on the
-  peer's `close_notify`, the Ranch transport `Teals.Ranch`, and
+  It provides `config/1`, `handshake/3` on an accepted TCP socket, passive
+  `recv/3` and active mode, `send/2` from any process, half-close with
+  `shutdown/2`, `controlling_process/2` and bounded `close/1`,
+  `half_close: false` for sockets that should end on the peer's
+  `close_notify`, the Ranch transport `Teals.Ranch`, and
   `Teals.Cowboy.StreamHandler`, which gives Cowboy and Plug the client
   certificate and ends WebSockets on the peer's `close_notify`.
 
