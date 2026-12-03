@@ -6,11 +6,14 @@ name: Release
 # - Pull requests that change the release build, and manual runs, build the
 #   artifacts and keep them on the run.
 # - A version tag (`v` and mix.exs's version, never a -dev one, which
-#   rustler_precompiled always builds from source) also attaches them to a
-#   draft GitHub release. Publishing that release, which makes the artifacts
-#   downloadable at Teals.Native's base_url, and then the Hex package with
-#   the release's checksum-Elixir.Teals.Native.exs at its root, stay with the
-#   maintainer (task 8.4).
+#   rustler_precompiled always builds from source) publishes the release.
+#   Pushing it is the publish decision and needs the maintainer's
+#   authorization (AGENTS.md). Once the artifacts pass their tests, the
+#   GitHub release is published with them and the checksum file, which makes
+#   them downloadable at Teals.Native's base_url, and then the Hex package,
+#   with that checksum file at its root, is published through Hex's workload
+#   identity: no API key is stored. Hex holds it for an owner's approval, and
+#   the job waits for that.
 on:
   push:
     tags: ['v*']
@@ -112,7 +115,7 @@ jobs:
       # No Rust: the library under test is the artifact, and nothing is built.
       # As in CI, tests of a CLI the runner lacks (incus here) are skipped.
       - run: mise exec -- native/teals_nif/test_artifact.sh artifacts/*.so.tar.gz checksums/checksum-Elixir.Teals.Native.exs
-  draft-release:
+  github-release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [checksums, test]
     runs-on: ubuntu-24.04
@@ -121,16 +124,102 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
       # Teals.Native downloads from releases/download/v<version>, and
       # rustler_precompiled builds -dev versions from source.
-      - run: |
+      - name: Tag matches a released version on main
+        run: |
           version="$(sed -n 's/^  @version "\(.*\)"$/\1/p' mix.exs)"
           case "$version" in *dev*) echo "a -dev version is never released" >&2; exit 1 ;; esac
           test "$GITHUB_REF_NAME" = "v$version"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "$GITHUB_REF_NAME is not on main" >&2
+            exit 1
+          }
+          grep -qxF "## $version" CHANGELOG.md || {
+            echo "CHANGELOG.md has no $version section" >&2
+            exit 1
+          }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "" artifacts/*
+      # A release that exists is never changed: a rebuilt artifact would not
+      # match the checksums a published Hex package carries. One left
+      # incomplete by an earlier run has to be deleted before a rerun.
+      - name: Publish the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if assets="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')"; then
+            for path in artifacts/*; do
+              grep -qxF "$(basename "$path")" <<< "$assets" || {
+                echo "release $GITHUB_REF_NAME exists without $(basename "$path"); delete it and rerun" >&2
+                exit 1
+              }
+            done
+            echo "release $GITHUB_REF_NAME is already published"
+            exit 0
+          fi
+          awk -v version="$version" '/^## / { found = ($2 == version); next } found { print }' \
+            CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file notes.md artifacts/*
+  hex:
+    needs: github-release
+    runs-on: ubuntu-24.04
+    # Leaves room for the wait for an owner's approval of the staged release.
+    timeout-minutes: 90
+    # The upmaru organization's workload identity accepts this workflow file
+    # (release.yml) in this environment only.
+    environment: release
+    permissions:
+      contents: read
+      # Exchanged with Hex for a short-lived token that can only publish.
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
+        with:
+          version: 2026.6.11
+          install: false
+      - run: mise trust && mise install
+      # Publishing builds the docs, which compiles the NIF from source as this
+      # repository always does.
+      - run: rustup show active-toolchain || rustup toolchain install
+      # Hex 2.7 or later: workload identity and --wait.
+      - run: mise exec -- mix local.hex --force && mise exec -- mix local.rebar --force && mise exec -- mix deps.get
+      # The checksum file the GitHub release carries, so the package matches
+      # the artifacts consumers download.
+      - run: gh release download "$GITHUB_REF_NAME" --pattern checksum-Elixir.Teals.Native.exs
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # A workload identity cannot create a package, so an owner publishes the
+      # first release; a version already on Hex is not uploaded again.
+      - name: Check Hex
+        id: hex
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          package="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 https://hex.pm/api/packages/teals)"
+          release="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "https://hex.pm/api/packages/teals/releases/$version")"
+          if [ "$package" = 404 ]; then
+            message="teals is not on Hex yet, and a workload identity cannot create it: an owner publishes $version with mix hex.publish and the checksum file from the GitHub release."
+            echo "::notice::$message"
+            echo "$message" >> "$GITHUB_STEP_SUMMARY"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif [ "$release" = 200 ]; then
+            echo "teals $version is already on Hex"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif [ "$package" = 200 ] && [ "$release" = 404 ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Hex answered $package for the package and $release for $version" >&2
+            exit 1
+          fi
+      # No HEX_API_KEY: mix hex.publish uses the job's OIDC token. --wait
+      # prints the approval URL and fails if the release is rejected or
+      # expires.
+      - if: steps.hex.outputs.publish == 'true'
+        run: mise exec -- mix hex.publish --yes --wait

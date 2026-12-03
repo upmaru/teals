@@ -32,7 +32,10 @@ Use Git Flow: `main` is released history, `develop` is integration,
 `feature/*` starts from `develop`, `release/*` starts from `develop` and
 finishes into both, and `hotfix/*` starts from `main` and finishes into both.
 Do not push, finish or merge branches, tag, create releases or publish
-packages without the maintainer's authorization. Every pull request opened by a bot or automated
+packages without the maintainer's authorization. Pushing a `v*` tag publishes:
+`release.yml` publishes the GitHub release with the precompiled NIFs, then the
+Hex package through the upmaru organization's workload identity (environment
+`release`), which an owner approves on Hex. Every pull request opened by a bot or automated
 agent must be created as a draft (for example, `gh pr create --draft`) and
 remain a draft until a human marks it ready for review. Bots and agents must
 never mark any pull request ready for review.
