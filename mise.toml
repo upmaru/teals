@@ -26,6 +26,15 @@ run = "native/teals_nif/core/fuzz/run.sh"
 description = "Run the teals_core and Elixir tests under AddressSanitizer on a nightly toolchain"
 run = "native/teals_nif/asan.sh"
 
+# Not part of `check`, which runs offline: cargo deny fetches the RustSec
+# advisory database. It needs cargo-deny installed (CI pins 0.22.2).
+[tasks.deny]
+description = "Check advisories, licenses, bans and sources of both Cargo lockfiles with cargo deny"
+run = [
+  "cargo deny --manifest-path native/teals_nif/Cargo.toml --config native/teals_nif/deny.toml check",
+  "cargo deny --manifest-path native/teals_nif/core/fuzz/Cargo.toml --config native/teals_nif/deny.toml check",
+]
+
 [tasks.load]
 description = "Run the load tests alone: memory per connection, handshake load and a long run"
 run = "MIX_ENV=test mix test --only load"
