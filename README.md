@@ -49,11 +49,85 @@ it builds from source, which needs Rust 1.91 or later and the optional
 `Teals` documents the socket API, half-close and active mode; `Teals.Ranch`
 and `Teals.Cowboy.StreamHandler` document the listener side.
 
+## Performance
+
+Compared with OTP's `:ssl` as a TLS 1.3 server, by
+[`bench/run.exs`](https://github.com/upmaru/teals/blob/main/bench/run.exs)
+(`mise run bench`). Both servers run in one VM behind the same accept loop and
+protocol, so only the TLS calls differ; a Go `crypto/tls` client drives both
+over loopback from its own process. Each figure, memory included, is the
+median of 5 rounds with OTP 27.3 and 16 schedulers. Both servers negotiated
+TLS_AES_128_GCM_SHA256 with X25519, and every handshake was a full one.
+Transfer and echo figures leave out opening their connections.
+
+Linux x86_64: an Ubuntu 24.04 container limited to 16 threads of an Intel Xeon
+E5-2697 v4; OTP's crypto uses Ubuntu's OpenSSL 3.0.13.
+
+| Scenario | teals | `:ssl` | teals / `:ssl` |
+| --- | ---: | ---: | ---: |
+| Handshakes, ECDSA P-256, 64 at a time | 6,020 /s | 3,760 /s | 1.60 |
+| Handshakes, RSA 2048, 64 at a time | 4,400 /s | 2,650 /s | 1.66 |
+| Download, 1 connection | 564 MiB/s | 651 MiB/s | 0.87 |
+| Download, 16 connections | 3,456 MiB/s | 4,078 MiB/s | 0.85 |
+| Upload, 1 connection | 207 MiB/s | 160 MiB/s | 1.29 |
+| Upload, 16 connections | 1,611 MiB/s | 533 MiB/s | 3.02 |
+| Echo 64 B, 1 connection | 12,300 round trips/s | 13,200 round trips/s | 0.93 |
+| Echo 64 B, 64 connections | 155,300 round trips/s | 153,100 round trips/s | 1.01 |
+| Memory per idle connection, BEAM only | 13.9 KiB | 26.3 KiB | — |
+
+macOS arm64: an Apple M4 Max (16 cores); OTP's crypto uses OpenSSL 3.5.7.
+
+| Scenario | teals | `:ssl` | teals / `:ssl` |
+| --- | ---: | ---: | ---: |
+| Handshakes, ECDSA P-256, 64 at a time | 11,970 /s | 12,060 /s | 0.99 |
+| Handshakes, RSA 2048, 64 at a time | 11,590 /s | 9,560 /s | 1.21 |
+| Download, 1 connection | 2,877 MiB/s | 2,020 MiB/s | 1.42 |
+| Download, 16 connections | 4,818 MiB/s | 4,238 MiB/s | 1.14 |
+| Upload, 1 connection | 631 MiB/s | 516 MiB/s | 1.22 |
+| Upload, 16 connections | 1,662 MiB/s | 764 MiB/s | 2.17 |
+| Echo 64 B, 1 connection | 28,900 round trips/s | 31,500 round trips/s | 0.92 |
+| Echo 64 B, 64 connections | 86,100 round trips/s | 94,200 round trips/s | 0.91 |
+| Memory per idle connection, BEAM and malloc | 24.8 KiB | 26.6 KiB | 0.93 |
+
+- On macOS both servers made about 12,000 handshakes a second, the client's
+  limit; the CPU table below shows the difference there.
+- Uploads are faster with teals on both, most with many connections.
+  Downloads are faster with teals on macOS and slower on Linux. Download on
+  one connection on Linux varied: two of three runs gave 0.87 to 0.88, one
+  1.65.
+- Small request and response messages are within about 10% either way.
+- teals keeps about 14 KiB per idle connection in the BEAM and 10 KiB in
+  rustls's malloc (measured on macOS only); `:ssl` keeps its state in the
+  BEAM.
+
+The VM's CPU time per operation, teals / `:ssl` (below 1 is less CPU for
+teals). It counts every thread of the VM, so it includes rustls in teals's NIF
+and OpenSSL in OTP's crypto NIF, and not the client; scheduler busy-waiting
+was off.
+
+| Scenario | Linux x86_64 | macOS arm64 |
+| --- | ---: | ---: |
+| Handshake, ECDSA P-256 | 0.35 | 0.40 |
+| Handshake, RSA 2048 | 0.43 | 0.51 |
+| Download, 1 connection | 1.21 | 1.11 |
+| Download, 16 connections | 0.92 | 1.11 |
+| Upload, 1 connection | 0.93 | 1.16 |
+| Upload, 16 connections | 0.67 | 0.83 |
+| Echo 64 B, 1 connection | 0.93 | 1.02 |
+| Echo 64 B, 64 connections | 0.92 | 1.24 |
+
+teals takes a third to a half of `:ssl`'s CPU per handshake, although rustls
+sends two session tickets per handshake and `:ssl` sends none, and less for
+uploads on many connections; otherwise the two are within about a quarter of
+each other, either way.
+
+These are loopback figures; run `mise run bench` on your own hardware.
+
 ## Development
 
 Tools are pinned with [mise](https://mise.jdx.dev) (Erlang, Elixir, Go for the
-interoperability tests' client, Node for OpenSpec) and `rust-toolchain.toml`
-(Rust, through rustup).
+clients of the interoperability tests and the benchmark, Node for OpenSpec)
+and `rust-toolchain.toml` (Rust, through rustup).
 
 ```bash
 mise trust && mise install
@@ -67,6 +141,10 @@ The tests also build a Go TLS client from `test/go_client`, which uses only
 Go's standard library; `mix test --exclude go` skips its cases. Tests that
 drive the `incus` or Docker CLI, each with scratch configuration in a temporary
 directory, run only when that CLI is on the `PATH`.
+
+`mise run bench` runs the comparison with `:ssl` above, sized by
+`BENCH_ROUNDS` (default 5), `BENCH_HANDSHAKES` (5,000), `BENCH_TRANSFER_MIB`
+(256), `BENCH_PINGPONG_SECONDS` (5) and `BENCH_IDLE_CONNECTIONS` (2,000).
 
 The load tests are excluded from `mise run check`; `mise run load` runs them
 alone. They hold `TEALS_LOAD_CONNECTIONS` connections (default 1000) to
