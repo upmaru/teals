@@ -62,6 +62,12 @@ echo "== NIF under ASan"
 cargo "+$toolchain" rustc --manifest-path native/teals_nif/Cargo.toml --locked \
   --release -p teals_nif --features test-panic --target "$target" \
   -- -Cllvm-args=-asan-globals=0
+# GATE PROTOTYPE (design decision 6): AWS-LC's C code must be instrumented.
+for archive in $(find "$CARGO_TARGET_DIR/$target" -name 'libaws_lc*crypto.a'); do
+  refs="$(nm -u "$archive" | grep -c __asan_report || true)"
+  echo "$archive: $refs __asan_report references"
+  [ "$refs" -gt 0 ] || { echo "asan.sh: AWS-LC is not instrumented" >&2; exit 1; }
+done
 mkdir -p priv/asan
 lib="$CARGO_TARGET_DIR/$target/release/libteals_nif"
 if [ -e "$lib.dylib" ]; then cp "$lib.dylib" priv/asan/teals_nif.so; else cp "$lib.so" priv/asan/teals_nif.so; fi
