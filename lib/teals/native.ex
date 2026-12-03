@@ -2,7 +2,9 @@ defmodule Teals.Native do
   @moduledoc false
   # The rustls NIF. Releases load a precompiled library verified by checksum;
   # developing this library builds it from source (config/config.exs), as does
-  # TEALS_BUILD=1 for a consumer.
+  # TEALS_BUILD=1 for a consumer. An explicit :force_build option takes the
+  # place of rustler_precompiled's own config, so that config is read here: a
+  # -dev version always builds, and this keeps a release version doing so too.
 
   version = Mix.Project.config()[:version]
 
@@ -11,7 +13,9 @@ defmodule Teals.Native do
     crate: "teals_nif",
     base_url: "https://github.com/upmaru/teals/releases/download/v#{version}",
     version: version,
-    force_build: System.get_env("TEALS_BUILD") in ["1", "true"],
+    force_build:
+      System.get_env("TEALS_BUILD") in ["1", "true"] or
+        Application.compile_env(:rustler_precompiled, [:force_build, :teals], false),
     # Passed to Cargo only for a source build; set by this repository's own
     # config, never by a consumer's.
     features: Application.compile_env(:teals, :native_features, []),
