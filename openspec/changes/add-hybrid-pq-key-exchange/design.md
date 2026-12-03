@@ -98,9 +98,16 @@ Read from source, not run:
   limited one. rustls 0.24 (in development) moves each provider into its
   own crate.
 
-Not measured: the Linux glibc floor with AWS-LC (no container engine ran
-here), Linux ASan, cargo-fuzz with AWS-LC, the handshake and memory load
-tests, and any handshake through teals itself.
+Not measured while planning: the handshake and memory load tests, and any
+client other than rustls's own negotiating through teals. The gates of task
+group 1 later ran the real build on a throwaway branch; tasks.md records
+their results:
+- three release targets built without CMake;
+- glibc floor still `GLIBC_2.34`;
+- `.tar.gz` artifacts about 0.6 MB larger each;
+- ASan, fuzzing and cargo-deny pass on Linux and macOS;
+- a rustls client offering only `X25519MLKEM768` negotiated it through
+  teals's own session under ASan.
 
 ## Decisions
 
@@ -116,12 +123,12 @@ The comparison below is the record of why.
 | Project rules | fits | breaks "never implement TLS protocol logic or cryptography here" | fits |
 | C toolchain on the three release targets | C compiler only, as with `ring`. No CMake, NASM or libclang (measured on macOS arm64) | unchanged | unchanged |
 | Source builds elsewhere | CMake and libclang where AWS-LC has no pre-generated bindings | unchanged | unchanged |
-| glibc floor (today `GLIBC_2.34`) | unknown until built. It cannot pass 2.35, the Ubuntu 22.04 runners' glibc, because the libraries are built there; gate 1.1 measures it | expected unchanged | unchanged |
+| glibc floor (today `GLIBC_2.34`) | unchanged, `GLIBC_2.34` (gate 1.1) | expected unchanged | unchanged |
 | ASan | AWS-LC's C instrumented the way `ring`'s is (measured on macOS); Linux untested. Its documented sanitizer switch needs CMake | unchanged; the new crate is Rust | unchanged |
 | Fuzzing | the existing targets reach the hybrid through rustls; AWS-LC's C runs uninstrumented for coverage, as `ring`'s does | the new combiner is our own code and needs its own target | unchanged |
 | cargo-deny | passes today's `deny.toml` (measured) | `ml-kem` `Apache-2.0 OR MIT` or `libcrux-ml-kem` Apache-2.0, both fit | unchanged |
 | Key table | the provider allows more (P-521 and ML-DSA verification, P-521 signing, possibly RSA over 4096); teals pins today's table (decision 3) | unchanged, `ring`'s | unchanged |
-| Artifact size | about +1.4 MB per library | small | unchanged |
+| Artifact size | about +1.4 MB per unpacked library, +0.6 MB per `.tar.gz` (gate 1.1) | small | unchanged |
 | Upstream direction | rustls's full-featured provider | custom code to port to rustls 0.24's provider crates | wait for `ring` or rustls |
 | Clients that get the hybrid | Go 1.24+ (module `go 1.24`+), OTP 29, OTP 28.3+ when configured, current browsers | same | none |
 
@@ -177,6 +184,11 @@ and RSA-PSS keys "sent as no certificate" in `:request`. With `aws-lc-rs`:
   scheme mapping, built from the algorithms `rustls-webpki` exports for
   aws-lc-rs (`webpki::aws_lc_rs`). P-521 clients then still send no
   certificate, and the advertised `signature_algorithms` do not change.
+  This needs `rustls-webpki` as a direct dependency, at the version rustls
+  locks. Gate evidence: with the provider switched and nothing pinned,
+  `certificate_request_by_mode` failed because the CertificateRequest
+  listed 0x0603 (ECDSA P-521) and 0x0904 to 0x0906 (ML-DSA). With the
+  pinned table it and every key-table test passed.
 
 Widening the table to match OTP more closely (P-521 identities and
 clients), or accepting ML-DSA client certificates, is a behaviour change of
@@ -249,8 +261,17 @@ It is generated each time, not committed.
   fuzzing as in decisions 6 and 7, and advisories through cargo-deny.
   AWS-LC is the library behind aws-lc-rs and AWS's TLS stacks, and the
   provider rustls recommends for full features.
-- **glibc floor rises** to 2.35 at most → gate 1.1 records it, and decision
-  12's text and the README say which.
+- **glibc floor**: measured unchanged at `GLIBC_2.34` (gate 1.1). The
+  `release.sh` line that prints it keeps a later AWS-LC bump visible.
+- **Weak allocator hooks on Linux**: the Linux libraries import four weak,
+  unprefixed symbols, `OPENSSL_memory_alloc`, `_realloc`, `_free` and
+  `_get_size`. AWS-LC routes all its allocations through them when they are
+  defined. If any library loaded into the BEAM defines them globally, for
+  example a program embedding BoringSSL or AWS-LC with custom allocators,
+  the dynamic linker binds teals's AWS-LC to that allocator. OpenSSL does
+  not define them. The macOS library has no such imports. → Task 3.6
+  checks whether AWS-LC can be built without the hooks or the symbols kept
+  local, and otherwise documents the behaviour.
 - **Source builds on unusual targets now need CMake and libclang** →
   documented in the README. The three release targets, Intel macOS and musl
   Linux have pre-generated bindings.
