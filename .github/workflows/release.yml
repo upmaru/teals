@@ -147,13 +147,19 @@ jobs:
           merge-multiple: true
       # A release that exists is never changed: a rebuilt artifact would not
       # match the checksums a published Hex package carries. One left
-      # incomplete by an earlier run has to be deleted before a rerun.
+      # incomplete or as a draft by an earlier run, whose libraries consumers
+      # cannot download, has to be deleted before a rerun.
       - name: Publish the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          if assets="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')"; then
+          if draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft')"; then
+            if [ "$draft" != false ]; then
+              echo "release $GITHUB_REF_NAME exists as a draft; delete it and rerun" >&2
+              exit 1
+            fi
+            assets="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')"
             for path in artifacts/*; do
               grep -qxF "$(basename "$path")" <<< "$assets" || {
                 echo "release $GITHUB_REF_NAME exists without $(basename "$path"); delete it and rerun" >&2
