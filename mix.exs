@@ -1,7 +1,7 @@
 defmodule Teals.MixProject do
   use Mix.Project
 
-  @version "0.1.0-dev"
+  @version "0.1.0"
   @source_url "https://github.com/upmaru/teals"
 
   def project do
@@ -10,6 +10,7 @@ defmodule Teals.MixProject do
       version: @version,
       elixir: "~> 1.19",
       start_permanent: false,
+      elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
       description:
         "TLS 1.3 server sockets with half-close, for Ranch and Cowboy, backed by rustls",
@@ -31,6 +32,7 @@ defmodule Teals.MixProject do
       licenses: ["Apache-2.0"],
       links: %{"GitHub" => @source_url, "Changelog" => "#{@source_url}/blob/main/CHANGELOG.md"},
       files: ~w(lib native/teals_nif/src native/teals_nif/Cargo.toml native/teals_nif/Cargo.lock
+                native/teals_nif/core/src native/teals_nif/core/Cargo.toml
                 checksum-Elixir.Teals.Native.exs mix.exs README.md CHANGELOG.md LICENSE NOTICE)
     ]
   end
@@ -43,6 +45,10 @@ defmodule Teals.MixProject do
     ]
   end
 
+  # Test helpers shared between test modules.
+  defp elixirc_paths(env) when env in [:test, :asan, :artifact], do: ["lib", "test/support"]
+  defp elixirc_paths(_env), do: ["lib"]
+
   # Ranges, not exact pins: consumers resolve exact versions in their own
   # lockfiles.
   defp deps do
@@ -53,6 +59,8 @@ defmodule Teals.MixProject do
       # The Ranch transport and Cowboy stream handler are optional.
       {:ranch, "~> 2.2", optional: true},
       {:cowboy, "~> 2.12", optional: true},
+      # Tests read the client certificate through Plug as well as Cowboy.
+      {:plug_cowboy, "~> 2.7", only: [:test, :asan, :artifact]},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false}
     ]

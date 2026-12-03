@@ -5,6 +5,8 @@ disable_tools = ["rust"]
 [tools]
 elixir = "1.19.5-otp-27"
 erlang = "27.3.4.16"
+# Builds the Go client of the interoperability tests (stdlib only).
+go = "1.25.14"
 node = "26.10.0"
 "npm:@fission-ai/openspec" = "1.14.0"
 
@@ -16,12 +18,45 @@ run = "mix deps.get"
 description = "Validate all OpenSpec artifacts strictly"
 run = "openspec validate --all --strict --no-interactive"
 
+[tasks.fuzz]
+description = "Run each fuzz target for FUZZ_SECONDS (default 60) on a nightly toolchain"
+run = "native/teals_nif/core/fuzz/run.sh"
+
+[tasks.asan]
+description = "Run the teals_core and Elixir tests under AddressSanitizer on a nightly toolchain"
+run = "native/teals_nif/asan.sh"
+
+# Not part of `check`, which runs offline: cargo deny fetches the RustSec
+# advisory database. It needs cargo-deny installed (CI pins 0.22.2).
+[tasks.deny]
+description = "Check advisories, licenses, bans and sources of both Cargo lockfiles with cargo deny"
+run = [
+  "cargo deny --manifest-path native/teals_nif/Cargo.toml --config native/teals_nif/deny.toml check",
+  "cargo deny --manifest-path native/teals_nif/core/fuzz/Cargo.toml --config native/teals_nif/deny.toml check",
+]
+
+[tasks.load]
+description = "Run the load tests alone: memory per connection, handshake load and a long run"
+run = "MIX_ENV=test mix test --only load"
+
 [tasks.check]
-description = "Format, compile, Credo, cargo fmt and clippy, tests and OpenSpec validation"
+description = "Format, compile, Credo, cargo fmt, clippy and tests, gofmt and go vet, Elixir tests and OpenSpec validation"
 run = [
   "mix format --check-formatted",
-  "cargo fmt --manifest-path native/teals_nif/Cargo.toml --check",
-  "cargo clippy --manifest-path native/teals_nif/Cargo.toml --locked --all-targets -- -D warnings",
+  "cargo fmt --manifest-path native/teals_nif/Cargo.toml --all --check",
+  "cargo fmt --manifest-path native/teals_nif/core/fuzz/Cargo.toml --all --check",
+  # The Go client of the interoperability tests.
+  'unformatted=$(gofmt -l test/go_client) && [ -z "$unformatted" ] || { echo "gofmt: $unformatted"; exit 1; }',
+  "GOTOOLCHAIN=local go -C test/go_client vet ./...",
+  # Clippy builds the NIF with the dev profile and `mix compile` with the
+  # release profile; compile_error! in Rustler and in the crate fails either if
+  # panics would abort. --all-features includes the test-panic NIF.
+  "cargo clippy --manifest-path native/teals_nif/Cargo.toml --locked --workspace --all-targets --all-features -- -D warnings",
+  # The fuzz targets type-check on stable; running them needs nightly (mise run fuzz).
+  "cargo clippy --manifest-path native/teals_nif/core/fuzz/Cargo.toml --locked --all-targets -- -D warnings",
+  # Only teals_core has Rust tests: a test binary of the NIF crate cannot link
+  # without the BEAM on Linux.
+  "cargo test --manifest-path native/teals_nif/Cargo.toml --locked -p teals_core",
   "mix compile --warnings-as-errors",
   "mix credo --strict",
   "MIX_ENV=test mix do compile --warnings-as-errors + test --warnings-as-errors",

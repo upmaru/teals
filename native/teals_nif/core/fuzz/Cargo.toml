@@ -1,0 +1,52 @@
+[package]
+name = "teals_core_fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+teals_core = { path = ".." }
+
+# Its own workspace: cargo-fuzz builds with nightly flags the NIF workspace
+# never sees.
+[workspace]
+members = ["."]
+
+# run.sh builds with `cargo fuzz run -O`, which leaves debug assertions off:
+# rustls 0.23.46 has one a peer reaches with a bad record after our
+# close_notify, so rustls runs as releases do. Our own code keeps assertions
+# and overflow checks.
+[profile.release.package.teals_core]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.teals_core_fuzz]
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "handshake"
+path = "fuzz_targets/handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session"
+path = "fuzz_targets/session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "der"
+path = "fuzz_targets/der.rs"
+test = false
+doc = false
+bench = false

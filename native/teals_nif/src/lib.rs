@@ -1,6 +1,15 @@
-//! The teals NIF: rustls as a sans-I/O TLS 1.3 server engine. It performs no
-//! I/O; Elixir owns the socket. Functions arrive with the NIF tasks of the
-//! OpenSpec change `add-half-close-tls-server`.
+//! The teals NIF: the `teals_core` TLS engine exposed to the BEAM. It performs
+//! no I/O; Elixir owns the socket.
 #![forbid(unsafe_code)]
+
+// Rustler turns a panic into an exception only when panics unwind; aborting
+// would take the VM down. This fails every build that would abort, whatever
+// its profile or RUSTFLAGS. Rustler 0.39 refuses such builds too; this keeps
+// the rule if a later Rustler does not.
+#[cfg(not(panic = "unwind"))]
+compile_error!("teals_nif must be built with panic = \"unwind\"");
+
+mod config;
+mod connection;
 
 rustler::init!("Elixir.Teals.Native");
