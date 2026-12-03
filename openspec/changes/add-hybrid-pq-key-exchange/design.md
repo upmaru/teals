@@ -117,15 +117,21 @@ without unresolved allocator hooks.
 
 ### 1. The `aws-lc-rs` provider
 
-The maintainer chose (a), switching to the `aws_lc_rs` provider. (b), a
-custom `SupportedKxGroup` beside `ring`, and (c), deferring, are rejected.
-The comparison below is the record of why.
+The maintainer chose rustls's built-in `aws_lc_rs` provider. It supplies
+`X25519MLKEM768` for the gateway's Go clients within the same rustls
+engine teals uses for TLS 1.3 and half-close. Rustls owns the hybrid
+implementation, and the fixed group list keeps the current classical
+groups available. The release prototype built bundled AWS-LC on all
+three targets without CMake, retained the Linux `GLIBC_2.34` floor and
+added about 0.6 MB per compressed artifact. The larger native dependency
+is acceptable subject to the final release checks, including Linux
+allocator isolation in task 3.6.
 
 | | (a) `aws-lc-rs` provider (chosen) | (b) `ring` plus our own hybrid on a pure-Rust ML-KEM (rejected) | (c) defer (rejected) |
 | --- | --- | --- | --- |
 | Who implements the hybrid | rustls (`X25519MLKEM768`, standardized in RFC 10024) | teals: splitting the shares, checking the encapsulation key, encapsulating, concatenating the secrets (ML-KEM first), around `ring`'s X25519 | nobody |
 | Project rules | fits | breaks "never implement TLS protocol logic or cryptography here" | fits |
-| C toolchain on the three release targets | C compiler only, as with `ring`. No CMake, NASM or libclang (measured on macOS arm64) | unchanged | unchanged |
+| C toolchain on the three release targets | Existing C compiler toolchain on all three targets (gate 1.1) | unchanged | unchanged |
 | Source builds elsewhere | CMake and libclang where AWS-LC has no pre-generated bindings | unchanged | unchanged |
 | glibc floor (today `GLIBC_2.34`) | unchanged, `GLIBC_2.34` (gate 1.1) | expected unchanged | unchanged |
 | ASan | Gate 1.2 measured C instrumentation with the existing clang flags on Linux and macOS. AWS-LC's own sanitizer switch needs CMake | unchanged; the new crate is Rust | unchanged |
@@ -136,15 +142,9 @@ The comparison below is the record of why.
 | Upstream direction | rustls's full-featured provider | custom code to port to rustls 0.24's provider crates | wait for `ring` or rustls |
 | Clients that get the hybrid | Go 1.24+ (module `go 1.24`+), OTP 29, OTP 28.3+ when configured, current browsers | same | none |
 
-(a) gets the hybrid from the people who maintain the TLS code, at the cost
-of a larger C dependency. (b) keeps the build as it is but puts
-key-exchange cryptography, with its constant-time and validation pitfalls,
-into this repository, using an ML-KEM crate that is unaudited or pre-1.0.
-That is the kind of code the project rules keep out. (c) costs nothing now
-and leaves recorded traffic open to future decryption, while the
-gateway's own Go clients already offer the hybrid. If a gate in task
-group 1 fails, the result goes back to the maintainer before anything
-else is built.
+A teals-owned hybrid would put key-exchange cryptography and its validation
+in this repository, outside the project's native-code rules. Deferring
+keeps the gateway's capable clients on classical key exchange.
 
 ### 2. Groups set explicitly
 
@@ -199,22 +199,27 @@ clients), or accepting ML-DSA client certificates, is a behaviour change of
 its own, with its own tests and gateway migration notes. It gets its own
 change.
 
-### 4. No `Teals.config/1` option
+### 4. Fixed key exchange policy
 
-Because rustls follows the client's preference, there is no preference
-left for a host to set. The only remaining switches are:
+Every listener in this change uses the group list in decision 2. The list
+lets capable clients negotiate the hybrid while preserving classical
+connections, including from OTP 27. Document it in `Teals.config/1` and
+the README.
 
-- Turning the hybrid off. This would only help a client that breaks on the
-  ServerHello's 1,120-byte share or on the HelloRetryRequest it caused by
-  listing the hybrid first without sending a share for it. No such client
-  is known.
-- Requiring the hybrid. This would lock out OTP 27 and 28 clients by
-  default and Go programs built for modules before 1.24, among them clients
-  the gateway serves today.
+Revisit a per-listener policy in a separate change when a deployment needs
+one of these behaviours.
 
-`Teals.config/1` refuses unknown options, so adding a `:key_exchange`
-option later is compatible if a host needs a policy. Until then the
-supported set is documented in `Teals.config/1` and the README.
+- Require hybrid key exchange for every connection to a listener whose
+  clients can all negotiate it. A client offering only classical groups
+  would then fail the handshake.
+- Use classical groups only on a listener with a reproduced compatibility
+  problem caused by hybrid negotiation, such as a peer that fails on the
+  larger ServerHello or the additional retry.
+
+Such a policy would filter the available groups for that listener and keep
+the current list as the default. Rustls chooses from the filtered list in
+the client's order, so a hybrid-only policy requires removing the classical
+groups from that listener's list. The provider can remain AWS-LC.
 
 ### 5. Release builds use the bundled AWS-LC, built with `cc`
 
@@ -232,6 +237,24 @@ Both precompiled Linux artifacts must also pass a dynamic symbol check.
 allocator hook appears, even as a weak import. If the bundled build cannot
 isolate the allocator within the project's native-code constraints, task
 3.6 returns the decision to the maintainer and blocks the release.
+
+Revisit the provider as a separate build choice if a deployment requires
+an artifact without AWS-LC, or if AWS-LC cannot pass the required release
+gates. Rustls accepts a provider at server configuration time, so an
+alternative build can keep the TLS engine and use one provider selected
+at compile time. Compiling several providers into one NIF and selecting
+at runtime keeps their native dependencies in the artifact and adds
+release and interoperability coverage for each provider.
+
+`rustls-openssl` is a candidate for an alternative build. It supports the
+same hybrid with a compatible OpenSSL build. Ubuntu 22.04 ships OpenSSL
+3.0, so the alternative would need to supply OpenSSL 3.5 or later for
+ML-KEM. See the [provider documentation](https://docs.rs/rustls-openssl/0.4.2/rustls_openssl/),
+[OpenSSL 3.5 release notes](https://openssl-library.org/post/2025-04-08-openssl-35-final-release/)
+and [Ubuntu 22.04 OpenSSL package](https://packages.ubuntu.com/jammy/openssl).
+
+Qualify any candidate against the supported targets, packaging and native
+checks, certificate behaviour, and the gateway's TLS and half-close tests.
 
 ### 6. ASan keeps `asan.sh`'s route
 
