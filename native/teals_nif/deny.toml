@@ -1,0 +1,47 @@
+# cargo deny for both lockfiles here: the NIF workspace (teals_nif and
+# teals_core) and the fuzz workspace in core/fuzz, which has its own
+# Cargo.lock. `mise run deny` and CI check each with this file:
+#
+#   cargo deny --manifest-path native/teals_nif/Cargo.toml --config native/teals_nif/deny.toml check
+#   cargo deny --manifest-path native/teals_nif/core/fuzz/Cargo.toml --config native/teals_nif/deny.toml check
+#
+# Every target is checked: a source build may run on any of them.
+
+[graph]
+all-features = true
+
+[advisories]
+# The RustSec database, fetched on every run: this check needs the network.
+yanked = "deny"
+# Unmaintained crates fail anywhere in the graph, not only as direct
+# dependencies.
+unmaintained = "all"
+unsound = "all"
+ignore = []
+
+[licenses]
+# Design decision 12: teals is Apache-2.0; rustls is Apache-2.0, ISC or MIT,
+# ring Apache-2.0 and ISC, Rustler Apache-2.0 or MIT, and the small
+# dependencies MIT, Apache-2.0, ISC, BSD-3-Clause (subtle) or Unicode-3.0
+# (unicode-ident).
+allow = ["Apache-2.0", "MIT", "ISC", "BSD-3-Clause", "Unicode-3.0"]
+confidence-threshold = 0.93
+exceptions = [
+  # Only in the fuzz workspace, never in a build of the NIF: libfuzzer-sys
+  # bundles LLVM's libFuzzer. The NIF workspace's check warns that it is
+  # unused.
+  { crate = "libfuzzer-sys", allow = ["NCSA"] },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# teals_nif's path dependency on teals_core, and the fuzz crate's; neither crate
+# is published.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

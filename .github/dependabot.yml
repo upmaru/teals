@@ -1,0 +1,33 @@
+# Weekly dependency updates into develop (Git Flow). GitHub reads this file
+# from the default branch, main, so it takes effect after the release that
+# carries it. The Go client in test/go_client uses only the standard library.
+version: 2
+updates:
+  # Both Cargo lockfiles: the NIF workspace and the fuzz workspace.
+  - package-ecosystem: cargo
+    directories:
+      - /native/teals_nif
+      - /native/teals_nif/core/fuzz
+    target-branch: develop
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        update-types: [minor, patch]
+  - package-ecosystem: mix
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: weekly
+    groups:
+      mix:
+        update-types: [minor, patch]
+  # Updates the commit SHA and the version comment of each pinned action.
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        update-types: [minor, patch]
