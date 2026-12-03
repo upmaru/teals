@@ -27,7 +27,7 @@ pub fn server() -> Session {
 
 /// A TLS 1.3 client that trusts any server.
 pub fn client() -> ClientConnection {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

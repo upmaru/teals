@@ -10,4 +10,6 @@ publish = false
 # BEAM. Profiles, including `panic = "unwind"`, come from the workspace root.
 
 [dependencies]
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+# Gate prototype: the aws-lc-rs verification algorithms for a ring-equivalent table.
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["aws-lc-rs"] }

@@ -290,7 +290,7 @@ mod tests {
     }
 
     fn client(with_cert: bool, alpn: &[&[u8]]) -> ClientConnection {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let builder = ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
@@ -379,6 +379,36 @@ mod tests {
         let mut client = client(false, &[]);
         handshake(&mut client, &mut server);
         assert_eq!(server.alpn_protocol(), None);
+    }
+
+    /// GATE PROTOTYPE: a client offering only X25519MLKEM768 gets it and
+    /// exchanges data, so the ASan and fuzz gates reach ML-KEM.
+    #[test]
+    fn hybrid_key_exchange() {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+        let provider = Arc::new(provider);
+        let config = ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyServer(provider)))
+            .with_no_client_auth();
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut client = ClientConnection::new(Arc::new(config), name).unwrap();
+        let mut server = server(Verify::None, None, &[]);
+        handshake(&mut client, &mut server);
+        assert_eq!(
+            server.tls.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert_eq!(
+            server.tls.handshake_kind(),
+            Some(rustls::HandshakeKind::Full)
+        );
+        client.writer().write_all(b"ping").unwrap();
+        let fed = server.feed(&outgoing(&mut client)).unwrap();
+        assert_eq!(fed.plaintext, b"ping");
     }
 
     #[test]
@@ -473,7 +503,7 @@ mod tests {
     /// The CA names and signature schemes the server asks a client for, if
     /// it asks.
     fn certificate_request(verify: Verify, cacerts: Option<&[u8]>) -> Option<Asked> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let request = Arc::new(CertificateRequest::default());
         let config = ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
