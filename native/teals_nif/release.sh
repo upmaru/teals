@@ -31,6 +31,9 @@ case "$target" in
   *) echo "not a release target: $target" >&2; exit 1 ;;
 esac
 
+# GATE PROTOTYPE (design decision 5): the bundled AWS-LC only, built with the
+# cc builder; fail rather than use CMake or a system AWS-LC.
+export AWS_LC_SYS_USE_SYSTEM=0 AWS_LC_SYS_CMAKE_BUILDER=0
 cargo build --manifest-path native/teals_nif/Cargo.toml --locked --release \
   --package teals_nif --target "$target"
 
@@ -43,6 +46,9 @@ cp "native/teals_nif/target/$target/release/$built" "$staging/$name"
 if [[ "$target" == *-linux-gnu ]]; then
   glibc="$(objdump -T "$staging/$name" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)"
   echo "$name needs $glibc"
+  echo "exported dynamic symbols:"
+  nm -D --defined-only "$staging/$name" | awk '{print $NF}' | sort
+  echo "AWS-LC symbols in the dynamic table: $(objdump -T "$staging/$name" | grep -ci 'aws_lc\|EVP_\|SSL_' || true)"
 fi
 
 tar -czf "$out/$name.tar.gz" -C "$staging" "$name"
