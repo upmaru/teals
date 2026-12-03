@@ -37,10 +37,13 @@ no pull request.
   - **Size:** the uploaded `.tar.gz` artifacts went from 729,561 to 1,370,084 bytes (`aarch64-apple-darwin`), 839,943 to 1,502,194 (`x86_64-unknown-linux-gnu`) and 781,222 to 1,366,670 (`aarch64-unknown-linux-gnu`). The unpacked macOS library is 2,874,464 bytes.
   - **Exports:** the Linux libraries export only `nif_init` and `teals_nif_nif_init`. Their dynamic tables also hold four weak *undefined* AWS-LC allocator hooks, `OPENSSL_memory_alloc`, `_realloc`, `_free` and `_get_size` (see design risks). The macOS library has none.
   - **Artifact tests:** passed on each target's runner: 174 tests on macOS 15, and 191 on each Ubuntu 22.04 runner, with none failing.
+  - **Release follow-up:** task 3.6 remains open until both Linux release artifacts pass the allocator isolation check.
 - [x] 1.2 ASan: on the same commit, `mise run asan` passes in CI on `ubuntu-24.04` (clang 18) and `macos-15`, and `nm` shows `__asan_report` references in the AWS-LC static library under `native/teals_nif/target/asan`. If Linux fails or the library is not instrumented, try `AWS_LC_SYS_SANITIZER=asan` with CMake installed in the job, and record which route works.
 
-  Result: passed, in CI runs 47061510411 and 47063191309, with `asan.sh`'s existing `CC_<target>`/`CFLAGS_<target>` route; AWS-LC's own sanitizer switch and CMake were not needed.
-  - **Instrumentation:** the throwaway `asan.sh` fails unless AWS-LC is instrumented. `__asan_report` references in AWS-LC's static library were 776 (test build) and 808 (NIF build) on ubuntu-24.04, and 754 and 790 on macos-15. The same check gave 754 and 789 locally on macOS.
+  Result: CI run 47061510411 passed on the initial gate commit. Follow-up
+  run 47063191309 passed with the prototype archive scan. Both used
+  `asan.sh`'s existing `CC_<target>`/`CFLAGS_<target>` route.
+  - **Instrumentation:** the prototype scanned the ASan target tree after the Rust suite ran. It found 776 (test build) and 808 (NIF build) `__asan_report` references in the AWS-LC archives on ubuntu-24.04, and 754 and 790 on macos-15. The scan gave 754 and 789 locally on macOS. Task 3.3 still needs to verify the archives actually linked in both builds before running either suite.
   - **Tests:** 28 Rust tests under ASan on each runner, including `hybrid_key_exchange`, which negotiated `X25519MLKEM768`. The Elixir suite with the ASan NIF ran 191 tests on Linux and 174 on macOS, with no failure and no report.
 - [x] 1.3 Fuzzing: `cargo fuzz build` of `der`, `handshake` and `session` succeeds on the pinned nightly on Linux, and `mise run fuzz` passes with the default 60 s per target.
 
@@ -63,27 +66,32 @@ no pull request.
   - no group in common failing with an alert.
 
   Verify: `cargo test -p teals_core`.
-- [ ] 2.5 Corrupted hybrid key share: a Rust test sends a ClientHello whose `X25519MLKEM768` share is truncated, too long, or carries an invalid encapsulation key. The session fails with an alert and an error, no panic, and the later calls behave as after any failed handshake. Verify: `cargo test -p teals_core`.
+- [ ] 2.5 Hybrid key share validation: exercise truncated, oversized and invalid encapsulation key cases with `X25519MLKEM768` selected. Assert an `illegal_parameter` alert and an error with no panic, and check that later calls behave as after any failed handshake. Also exercise a well-formed ClientHello that lists X25519 first with a valid X25519 share and an invalid hybrid share. Assert it completes with X25519 without a HelloRetryRequest. Verify: `cargo test -p teals_core`.
 - [ ] 2.6 Elixir: `Teals.config/1` with a `:key_exchange` or `:groups` option returns `{:error, {:unknown_option, name}}`. Document the supported groups in `Teals.config/1` and the README. Verify: `mix test`, and `mix docs` with no warnings.
 
 ## 3. Build, sanitizer, fuzzing and dependency checks
 
 - [ ] 3.1 C toolchain for release builds. AWS-LC needs a C compiler on every release target, as `ring` did; the macOS 15 and Ubuntu 22.04 runners have one. It does not need CMake while aws-lc-sys has pre-generated bindings for the target. In `release.sh`, export `AWS_LC_SYS_USE_SYSTEM=0` and `AWS_LC_SYS_CMAKE_BUILDER=0` before `cargo build`, so a release links only the bundled AWS-LC and fails rather than switching to CMake. If gate 1.1 found a runner that needs CMake, install it in `release.yml` instead, and record why in design decision 5. Verify: a local `release.sh aarch64-apple-darwin` with `OPENSSL_DIR` set to an OpenSSL installation still builds from the bundled AWS-LC (no "Auto-detected system-installed AWS-LC" warning), and the release workflow passes.
-- [ ] 3.2 glibc floor: `release.sh` keeps printing the newest `GLIBC_` version on Linux, and also prints the library's defined dynamic symbols (expected: `nif_init` and `teals_nif_nif_init`, as gate 1.1 found) and its weak undefined ones (expected: the four `OPENSSL_memory_*` hooks of task 3.6). It fails on any other. Write the measured floor from the release workflow into design decision 5, the README and the CHANGELOG. Verify: the workflow log for both Linux targets.
-- [ ] 3.3 ASan for AWS-LC: in `asan.sh`, change the comments from `ring`'s C code to AWS-LC's, keep the `CC_<target>`/`CFLAGS_<target>` route, or the one gate 1.2 found, and fail before any test unless the linked AWS-LC library references `__asan_report*`. Update the CI comment that says clang compiles `ring`'s C code. Verify: `mise run asan` passes on both CI runners, and a local run with the CFLAGS export removed fails at the new check.
+- [ ] 3.2 glibc floor and exports: `release.sh` keeps printing the newest `GLIBC_` version on Linux. Print the defined dynamic symbols and fail if an export other than `nif_init` or `teals_nif_nif_init` appears. Apply the separate allocator import check in task 3.6. Write the measured floor from the release workflow into design decision 5, the README and the CHANGELOG. Verify: the workflow log for both Linux targets.
+- [ ] 3.3 ASan for AWS-LC: in `asan.sh`, retain the target-specific clang flags demonstrated by gate 1.2. Build the Rust test executable and the NIF used by the Elixir suite before either suite runs. Identify each linked AWS-LC archive from its build's link inputs. Fail before running either suite if either archive cannot be identified, is missing, or has no `__asan_report*` references. Update the script and CI comments to describe AWS-LC. Verify: `mise run asan` passes on both CI runners. Negative checks cover an uninstrumented linked archive and a missing linked archive while a stale instrumented archive is present. Both checks must fail before any tests run.
 - [ ] 3.4 Fuzz targets: in `core/fuzz/src/lib.rs`, the fuzz client moves to `aws_lc_rs` and takes its preferred group (`X25519MLKEM768` or X25519) from the input, so `session` runs negotiate both. `run.sh` writes a hybrid ClientHello from that client as a seed for the `handshake` target before running, and does not commit it. Verify: `mise run fuzz`, and a test in the fuzz crate's library that checks each preference negotiates its group.
 - [ ] 3.5 cargo-deny licences: aws-lc-rs 1.19.0 (`ISC AND (Apache-2.0 OR ISC)`), aws-lc-sys 0.47.0 (ISC, Apache-2.0, MIT and BSD-3-Clause, with `MIT-0` only as an alternative) and the new build crates fit today's `allow` list, as measured in planning. Name aws-lc-rs and aws-lc-sys and their expressions in `deny.toml`'s licence comment in place of `ring`'s. Add a licence to `allow`, or a crate-scoped `exceptions` entry, only if the locked versions need one, and name the crate in a comment. Verify: `mise run deny` for both lockfiles, and `mise run check`.
 
-- [ ] 3.6 Weak allocator hooks: find out whether aws-lc-sys can build AWS-LC without the weak `OPENSSL_memory_*` imports, or whether the release link can keep them out of the dynamic table, for example with a linker option that leaves no `unsafe` or C code of our own. If neither works, document in the README that a library defining those symbols in the same VM takes over AWS-LC's allocator. Verify: `objdump -T` on both Linux artifacts in the release workflow, or the README section.
+- [ ] 3.6 Linux allocator isolation: build or link the bundled AWS-LC so neither Linux artifact has unresolved `OPENSSL_memory_*` allocator hooks, within the project's native-code constraints. Have `release.sh` inspect each artifact's dynamic symbol table and fail before upload on any such import, including weak imports. Verify: both Linux release workflow jobs pass and report the result of `objdump -T`; the check rejects a gate artifact that contains the weak imports recorded in task 1.1. If allocator isolation cannot be achieved, record the evidence and return the decision to the maintainer before releasing.
 
 ## 4. Interoperability and load
 
 - [ ] 4.1 Hybrid-capable client: `test/go_client` (module `go 1.25`) reports `ConnectionState().CurveID`, and an Elixir interoperability test asserts `X25519MLKEM768`. The same client run with `GODEBUG=tlsmlkem=0` connects with X25519. Verify: `mix test` with the Go client tests included, in CI on Linux and macOS.
 - [ ] 4.2 Classical client: the existing OTP 27 `ssl` client tests pass unchanged; OTP 27 offers no ML-KEM. If an OTP 28.3+ or 29 is available, record in design.md what it negotiates with default options and with `supported_groups: [x25519mlkem768, x25519]`, and whether it needed a HelloRetryRequest. This answers the open question and is not required for the change to land.
-- [ ] 4.3 Load: rerun the memory-per-connection and handshake load tests (`mise run load`) once with OTP 27 clients (X25519) and once with the Go client negotiating the hybrid. Record both next to the `ring` numbers from `add-half-close-tls-server`, on the same machine.
+- [ ] 4.3 Load: run the Go fleet memory-per-connection and handshake load
+  cases (`mise run load`) on one machine with the same Go client build and
+  workload settings. Measure `ring` with X25519, AWS-LC with X25519, and
+  AWS-LC with `X25519MLKEM768`. Set `GODEBUG=tlsmlkem=0` for the X25519
+  runs and enable the hybrid for the third. Use the client's
+  `ConnectionState().CurveID` to assert the expected group on every measured
+  connection and record the three measurements together.
 - [ ] 4.4 Gateway clients: the `incus` CLI completes `incus remote add` and a query against a teals listener, as in task 1.5 of `add-half-close-tls-server`, and a Docker CLI hijack (task 1.1 of that change) still passes. Record the group each negotiated, from a packet capture or the server's debug log.
 
-## 5. Documentation and follow-up
+## 5. Documentation
 
 - [ ] 5.1 CHANGELOG and README: the hybrid group, the switch from `ring` to AWS-LC, the measured artifact size and glibc floor, and that source builds outside the pre-generated targets need CMake and libclang. Verify: `mise run check`.
-- [ ] 5.2 Once `add-half-close-tls-server` and this change are both archived, reword the `native-packaging` requirement "Native input is fuzzed and sanitized" from `ring`'s C code to the crypto library's, with a MODIFIED delta in a small change of its own. Verify: `openspec validate --all --strict`.

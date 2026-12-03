@@ -105,9 +105,13 @@ their results:
 - three release targets built without CMake;
 - glibc floor still `GLIBC_2.34`;
 - `.tar.gz` artifacts about 0.6 MB larger each;
-- ASan, fuzzing and cargo-deny pass on Linux and macOS;
+- the ASan, fuzzing and cargo-deny probes pass, with runner details in tasks.md;
 - a rustls client offering only `X25519MLKEM768` negotiated it through
   teals's own session under ASan.
+
+These runs establish the provider's feasibility. Tasks 3.3 and 3.6 still
+require pre-test verification of both linked archives and release artifacts
+without unresolved allocator hooks.
 
 ## Decisions
 
@@ -119,12 +123,12 @@ The comparison below is the record of why.
 
 | | (a) `aws-lc-rs` provider (chosen) | (b) `ring` plus our own hybrid on a pure-Rust ML-KEM (rejected) | (c) defer (rejected) |
 | --- | --- | --- | --- |
-| Who implements the hybrid | rustls (`X25519MLKEM768`, maintained with the IETF draft) | teals: splitting the shares, checking the encapsulation key, encapsulating, concatenating the secrets (ML-KEM first), around `ring`'s X25519 | nobody |
+| Who implements the hybrid | rustls (`X25519MLKEM768`, standardized in RFC 10024) | teals: splitting the shares, checking the encapsulation key, encapsulating, concatenating the secrets (ML-KEM first), around `ring`'s X25519 | nobody |
 | Project rules | fits | breaks "never implement TLS protocol logic or cryptography here" | fits |
 | C toolchain on the three release targets | C compiler only, as with `ring`. No CMake, NASM or libclang (measured on macOS arm64) | unchanged | unchanged |
 | Source builds elsewhere | CMake and libclang where AWS-LC has no pre-generated bindings | unchanged | unchanged |
 | glibc floor (today `GLIBC_2.34`) | unchanged, `GLIBC_2.34` (gate 1.1) | expected unchanged | unchanged |
-| ASan | AWS-LC's C instrumented the way `ring`'s is (measured on macOS); Linux untested. Its documented sanitizer switch needs CMake | unchanged; the new crate is Rust | unchanged |
+| ASan | Gate 1.2 measured C instrumentation with the existing clang flags on Linux and macOS. AWS-LC's own sanitizer switch needs CMake | unchanged; the new crate is Rust | unchanged |
 | Fuzzing | the existing targets reach the hybrid through rustls; AWS-LC's C runs uninstrumented for coverage, as `ring`'s does | the new combiner is our own code and needs its own target | unchanged |
 | cargo-deny | passes today's `deny.toml` (measured) | `ml-kem` `Apache-2.0 OR MIT` or `libcrux-ml-kem` Apache-2.0, both fit | unchanged |
 | Key table | the provider allows more (P-521 and ML-DSA verification, P-521 signing, possibly RSA over 4096); teals pins today's table (decision 3) | unchanged, `ring`'s | unchanged |
@@ -223,16 +227,24 @@ runner change that would need CMake fails the build instead of changing
 how it is made. Consumers' source builds keep aws-lc-sys's defaults. A
 host that links its own AWS-LC on purpose may do so.
 
+Both precompiled Linux artifacts must also pass a dynamic symbol check.
+`release.sh` fails before upload if an unresolved `OPENSSL_memory_*`
+allocator hook appears, even as a weak import. If the bundled build cannot
+isolate the allocator within the project's native-code constraints, task
+3.6 returns the decision to the maintainer and blocks the release.
+
 ### 6. ASan keeps `asan.sh`'s route
 
 `asan.sh` already sets `CC_<target>` and `CFLAGS_<target>` with
-`-fsanitize=address` for `ring`. aws-lc-sys's `cc` builder reads the same
-variables (measured on macOS). The script keeps that route and adds a check
-that the AWS-LC library it linked is instrumented: a non-zero count of
-`__asan_report` references, so a builder change cannot silently drop
-coverage. AWS-LC's own `AWS_LC_SYS_SANITIZER=asan` is the fallback if Linux
-needs it; it would add CMake to the ASan job. Assembly is not instrumented,
-as with `ring`.
+`-fsanitize=address`. Gate 1.2 confirmed that aws-lc-sys's `cc` builder reads
+the same variables on Linux and macOS. The script will build the Rust test
+executable and the NIF before running either suite. It will identify the
+AWS-LC archive from each build's link inputs and require
+`__asan_report*` references in both. An unidentified, missing or
+uninstrumented linked archive fails the run. Files from other builds are
+irrelevant to the check. AWS-LC's own `AWS_LC_SYS_SANITIZER=asan` is the
+fallback if Linux needs it and would add CMake to the ASan job. The
+instrumentation covers C and Rust. Assembly is outside its coverage.
 
 ### 7. Fuzzing reaches the hybrid
 
@@ -247,12 +259,18 @@ It is generated each time, not committed.
 
 - Rust tests in `teals_core` use a rustls client: the hybrid when the client
   prefers it, X25519 when it lists X25519 first, a HelloRetryRequest when it
-  lists the hybrid first without a share, a hybrid-only client, and a
-  corrupted hybrid share failing with an alert and no panic.
+  lists the hybrid first without a share, and a hybrid-only client. A bad
+  share for the selected hybrid group produces an `illegal_parameter`
+  alert as specified by RFC 10024. A valid X25519 share still succeeds
+  when X25519 is selected and the unused hybrid share is invalid.
 - The Go interoperability client reports `ConnectionState().CurveID`
   (Go 1.25), and an Elixir test asserts `X25519MLKEM768`.
 - The OTP `ssl` client of the existing tests (OTP 27, pinned) asserts that
   it still connects. It cannot report the group.
+- Run the Go fleet memory-per-connection and handshake-load cases on the
+  same machine for `ring` with X25519, AWS-LC with X25519, and AWS-LC with
+  `X25519MLKEM768`. Use the same client build and workload settings.
+  Assert each run's negotiated group using the Go client's `CurveID`.
 
 ## Risks / Trade-offs
 
@@ -263,15 +281,14 @@ It is generated each time, not committed.
   provider rustls recommends for full features.
 - **glibc floor**: measured unchanged at `GLIBC_2.34` (gate 1.1). The
   `release.sh` line that prints it keeps a later AWS-LC bump visible.
-- **Weak allocator hooks on Linux**: the Linux libraries import four weak,
-  unprefixed symbols, `OPENSSL_memory_alloc`, `_realloc`, `_free` and
-  `_get_size`. AWS-LC routes all its allocations through them when they are
-  defined. If any library loaded into the BEAM defines them globally, for
-  example a program embedding BoringSSL or AWS-LC with custom allocators,
-  the dynamic linker binds teals's AWS-LC to that allocator. OpenSSL does
-  not define them. The macOS library has no such imports. → Task 3.6
-  checks whether AWS-LC can be built without the hooks or the symbols kept
-  local, and otherwise documents the behaviour.
+- **Weak allocator hooks on Linux**: the gate artifacts import four weak,
+  unprefixed symbols, `OPENSSL_memory_alloc`, `OPENSSL_memory_realloc`,
+  `OPENSSL_memory_free` and `OPENSSL_memory_get_size`. Another native
+  library exporting these symbols into the BEAM's global scope can change
+  AWS-LC's allocator. AWS-LC resolves the hooks individually, so a partial
+  set can send allocation and freeing through different paths and crash
+  the VM. The macOS gate artifact had no such imports. Task 3.6 requires
+  allocator isolation on both Linux release artifacts.
 - **Source builds on unusual targets now need CMake and libclang** →
   documented in the README. The three release targets, Intel macOS and musl
   Linux have pre-generated bindings.
@@ -283,9 +300,8 @@ It is generated each time, not committed.
   only a classical share. → It asked for the hybrid. Covered by a test, and
   no known gateway client does this.
 - **ML-KEM is young**: the hybrid keeps X25519's strength if ML-KEM falls.
-  The codepoint (0x11EC) is IANA-registered and its draft
-  (draft-ietf-tls-ecdhe-mlkem) is the one rustls implements. rustls
-  upgrades follow it.
+  [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html) defines the
+  IANA-registered group (0x11EC).
 - **Wrong evidence about clients**: OTP 28's and the browsers' behaviour is
   read, not measured. → The design claims only what the Go and OTP 27 runs
   showed, and the spec scenarios use those clients.
