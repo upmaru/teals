@@ -1,0 +1,310 @@
+## Context
+
+See the proposal for why. Today `native/teals_nif/core/Cargo.toml` builds
+rustls 0.23 (locked at 0.23.46) with `default-features = false` and the
+`ring` and `std` features. `core/src/config.rs` builds every `ServerConfig`
+from `rustls::crypto::ring::default_provider()`, and the Rust tests in
+`session.rs` and the fuzz client in `core/fuzz/src/lib.rs` use the same
+provider. In rustls 0.23.46 that provider's `ALL_KX_GROUPS` is X25519,
+secp256r1 and secp384r1. ML-KEM, and the hybrid groups built on it, exist
+only in the `aws_lc_rs` provider (`crypto::aws_lc_rs::kx_group::X25519MLKEM768`).
+Its hybrid combiner, `aws_lc_rs::pq::hybrid::Hybrid`, is `pub(crate)`, so it
+cannot be reused around another provider.
+
+Constraints from the project:
+
+- `openspec/config.yaml`: never implement TLS protocol logic or cryptography
+  here.
+- AGENTS.md: the crates forbid their own `unsafe` code, do no I/O, build with
+  `panic = "unwind"`, and run handshake input on dirty CPU schedulers.
+- `add-half-close-tls-server` decision 7 documents the key table, whose
+  limits come from `ring`. Decision 12 documents the licences, the three
+  release targets and the glibc floor. `release.yml` builds natively on
+  macOS 15 and Ubuntu 22.04 (x86_64 and Arm), and both Linux libraries
+  currently need `GLIBC_2.34` at most (tasks 8.1 and 8.3 of that change).
+
+How rustls 0.23.46 picks a group as a server, which shapes everything below
+(`server/hs.rs`, `choose_suite_and_kx_group`, and `server/tls13.rs`): it walks
+the client's `supported_groups` in the client's order and takes the first
+group the server also supports. Its own list order does not matter for this.
+If the client sent no key share for that group, the server sends a
+HelloRetryRequest for it, which costs one round trip.
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- Negotiate `X25519MLKEM768` with every client that prefers it, with no new
+  native code of our own and no new `unsafe`.
+- Leave every other observable behaviour unchanged: the classical groups,
+  the key table, the client certificate modes, the API and the options.
+- Keep the release targets, ASan, fuzzing and cargo-deny gates as strict as
+  they are, now covering the new C library.
+
+**Non-Goals:**
+
+- Post-quantum authentication (ML-DSA certificates and signatures).
+- Other post-quantum groups: `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, or
+  pure `MLKEM768` and `MLKEM1024`. Pure ML-KEM drops the classical safety
+  net, and the other hybrids are not what the gateway's clients offer first.
+- A FIPS build (`aws-lc-rs/fips`), which needs CMake and Go to build.
+- Reporting the negotiated group through the Elixir API.
+- Widening the key table (P-521, RSA over 4096 bits), which the new provider
+  would allow.
+
+## Evidence so far
+
+Gathered while planning in a scratch Cargo project outside this repository,
+on macOS arm64 (Apple silicon) with Rust 1.100.0 on 2026-12-03. None of it
+is a test of this library.
+
+| Question | Result |
+| --- | --- |
+| What does rustls 0.23.46 with `aws_lc_rs` resolve to? | `aws-lc-rs` 1.19.0 and `aws-lc-sys` 0.47.0. New crates compared with `ring`: `aws-lc-rs`, `aws-lc-sys`, and the build-only `cmake`, `dunce`, `fs_extra`, `jobserver`, `pkg-config`, plus `getrandom` and `r-efi` in the lockfile. `ring` leaves the build graph. |
+| Does it need CMake on the release targets? | No. aws-lc-sys 0.47.0 ships pre-generated bindings for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (and Intel macOS and musl Linux). With bindings present and no sanitizer requested, its build script uses the `cc` builder, which needs only a C compiler. It built on macOS arm64 with no `cmake` on `PATH`. Linux was not built. |
+| Size and cold build time | A stripped release cdylib that only builds the provider: 2,177,584 bytes with `aws_lc_rs` and 765,872 with `ring`. Cold release build of the dependencies: 12.5 s and 5.4 s. |
+| Symbols | The cdylib exports only its own entry point. 3,706 of AWS-LC's 3,726 global functions also carry an `aws_lc_0_47_0_` prefix, so they cannot clash with the OpenSSL that OTP's `crypto` loads into the same VM. Checked on macOS only. |
+| cargo-deny with this repo's `deny.toml` | advisories, bans, licences and sources ok. `aws-lc-sys` declares `ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)`, `aws-lc-rs` `ISC AND (Apache-2.0 OR ISC)`, and `dunce` `CC0-1.0 OR MIT-0 OR Apache-2.0`. All fit the existing allow list. |
+| Does `asan.sh`'s way of instrumenting C reach AWS-LC? | Yes, on macOS. With `asan.sh`'s `CC_<target>` and `CFLAGS_<target>` and `-Zsanitizer=address`, the `cc` builder compiled AWS-LC instrumented: its static library references `__asan_report*` 754 times, against 0 in a plain build. A test that builds the provider passed under ASan. No handshake ran under ASan. aws-lc-sys's own sanitizer switch (`AWS_LC_SYS_SANITIZER`, or its `asan` feature) forces the CMake builder instead. |
+| Group negotiated, scratch rustls server, ECDSA P-256 identity | Against `aws_lc_rs`: Go 1.24.11 and 1.25.14 clients built from a module declaring `go 1.24` got `X25519MLKEM768`, as a full handshake with no HelloRetryRequest. The same clients built from a module declaring `go 1.23`, Go 1.25.14 run with `GODEBUG=tlsmlkem=0`, Go 1.23.7, and OTP 27 `ssl` (the pinned 27.3.4.16) got X25519. Against `ring`: every client got X25519, also with no HelloRetryRequest. |
+| The gateway's real clients | The `incus` 7.5.1 CLI (built with Go 1.27.1) and a Docker CLI build (Go 1.26.8) installed on the planning machine have no `tlsmlkem=0` in their `DefaultGODEBUG`, so they offer the hybrid. They were inspected, not connected. This repository's Go interoperability client (`test/go_client`) declares `go 1.25`. |
+
+Read from source, not run:
+
+- OTP `ssl` (`tls_v1.erl` at each release tag). 28.0 has no ML-KEM. 28.1
+  adds pure ML-KEM groups. 28.3 to 28.5 list `x25519mlkem768` in the
+  default groups but after `x25519` and the other ECC groups, so a rustls
+  server picks X25519 for them. An OTP 28.3+ client gets the hybrid only
+  with `supported_groups` naming it first, and only if its `crypto` is
+  built on an OpenSSL with ML-KEM (`ssl` filters the groups by what
+  `crypto` supports). OTP 29.0 lists `x25519mlkem768` first by default.
+  Which key shares OTP sends, and so whether OTP 29 costs a
+  HelloRetryRequest, was not checked.
+- Browsers, from Cloudflare's post-quantum support table, a secondary
+  source: `X25519MLKEM768` by default in Chrome 131+, Firefox 132+ desktop
+  and Safari 26. Not tested; the gateway is not browser-facing.
+- Pure-Rust ML-KEM crates, for option (b). RustCrypto `ml-kem` 0.3.4 is
+  `Apache-2.0 OR MIT` and needs Rust 1.87; its README warns that it has
+  never been independently audited. `libcrux-ml-kem` 0.0.12 is Apache-2.0
+  and pre-1.0; parts of it are formally verified with hax and F*.
+- Invalid client shares. rustls 0.23.46 maps any failure of
+  `EncapsulationKey::new` (wrong length) or `encapsulate` to
+  `PeerMisbehaved::InvalidKeyShare`. AWS-LC 0.47.0's encapsulation
+  (mlkem-native, `mlk_kem_enc_derand`) runs the FIPS 203 public-key check
+  first, so an encapsulation key with out-of-range coefficients is refused
+  rather than used.
+- rustls's own README calls the `aws-lc-rs` provider the one with a complete
+  feature set, including post-quantum algorithms, and `ring` the more
+  limited one. rustls 0.24 (in development) moves each provider into its
+  own crate.
+
+Not measured while planning: the handshake and memory load tests, and any
+client other than rustls's own negotiating through teals. The gates of task
+group 1 later ran the real build on a throwaway branch; tasks.md records
+their results:
+- three release targets built without CMake;
+- glibc floor still `GLIBC_2.34`;
+- `.tar.gz` artifacts about 0.6 MB larger each;
+- ASan, fuzzing and cargo-deny pass on Linux and macOS;
+- a rustls client offering only `X25519MLKEM768` negotiated it through
+  teals's own session under ASan.
+
+## Decisions
+
+### 1. The `aws-lc-rs` provider
+
+The maintainer chose (a), switching to the `aws_lc_rs` provider. (b), a
+custom `SupportedKxGroup` beside `ring`, and (c), deferring, are rejected.
+The comparison below is the record of why.
+
+| | (a) `aws-lc-rs` provider (chosen) | (b) `ring` plus our own hybrid on a pure-Rust ML-KEM (rejected) | (c) defer (rejected) |
+| --- | --- | --- | --- |
+| Who implements the hybrid | rustls (`X25519MLKEM768`, maintained with the IETF draft) | teals: splitting the shares, checking the encapsulation key, encapsulating, concatenating the secrets (ML-KEM first), around `ring`'s X25519 | nobody |
+| Project rules | fits | breaks "never implement TLS protocol logic or cryptography here" | fits |
+| C toolchain on the three release targets | C compiler only, as with `ring`. No CMake, NASM or libclang (measured on macOS arm64) | unchanged | unchanged |
+| Source builds elsewhere | CMake and libclang where AWS-LC has no pre-generated bindings | unchanged | unchanged |
+| glibc floor (today `GLIBC_2.34`) | unchanged, `GLIBC_2.34` (gate 1.1) | expected unchanged | unchanged |
+| ASan | AWS-LC's C instrumented the way `ring`'s is (measured on macOS); Linux untested. Its documented sanitizer switch needs CMake | unchanged; the new crate is Rust | unchanged |
+| Fuzzing | the existing targets reach the hybrid through rustls; AWS-LC's C runs uninstrumented for coverage, as `ring`'s does | the new combiner is our own code and needs its own target | unchanged |
+| cargo-deny | passes today's `deny.toml` (measured) | `ml-kem` `Apache-2.0 OR MIT` or `libcrux-ml-kem` Apache-2.0, both fit | unchanged |
+| Key table | the provider allows more (P-521 and ML-DSA verification, P-521 signing, possibly RSA over 4096); teals pins today's table (decision 3) | unchanged, `ring`'s | unchanged |
+| Artifact size | about +1.4 MB per unpacked library, +0.6 MB per `.tar.gz` (gate 1.1) | small | unchanged |
+| Upstream direction | rustls's full-featured provider | custom code to port to rustls 0.24's provider crates | wait for `ring` or rustls |
+| Clients that get the hybrid | Go 1.24+ (module `go 1.24`+), OTP 29, OTP 28.3+ when configured, current browsers | same | none |
+
+(a) gets the hybrid from the people who maintain the TLS code, at the cost
+of a larger C dependency. (b) keeps the build as it is but puts
+key-exchange cryptography, with its constant-time and validation pitfalls,
+into this repository, using an ML-KEM crate that is unaudited or pre-1.0.
+That is the kind of code the project rules keep out. (c) costs nothing now
+and leaves recorded traffic open to future decryption, while the
+gateway's own Go clients already offer the hybrid. If a gate in task
+group 1 fails, the result goes back to the maintainer before anything
+else is built.
+
+### 2. Groups set explicitly
+
+teals builds its `CryptoProvider` from `aws_lc_rs::default_provider()` and
+replaces `kx_groups` with exactly `[X25519MLKEM768, X25519, SECP256R1,
+SECP384R1]`. It does not rely on the provider's defaults or on rustls's
+`prefer-post-quantum` feature. A rustls or aws-lc-rs upgrade then cannot
+silently add or drop a group, and a test asserts the set. The order does
+not affect selection in rustls 0.23.46 (see Context). The hybrid comes
+first in case a later rustls honours server preference. A test that a
+client listing X25519 first still gets X25519 without a HelloRetryRequest
+would catch such a change.
+
+rustls's `prefer-post-quantum` feature stays off. In rustls 0.23.46 it
+only reorders the provider's `DEFAULT_KX_GROUPS` and `ALL_KX_GROUPS`,
+moving the hybrids to the front. teals replaces that list, and the server
+follows the client's order anyway, so the feature would change nothing
+teals uses. It would also make the order depend on a cargo feature that
+another crate in a consumer's build could switch on.
+
+Alternative rejected: the provider's `DEFAULT_KX_GROUPS`, whose contents
+depend on cargo features and on the rustls version.
+
+### 3. The key table does not change
+
+Decision 7 of `add-half-close-tls-server` lists what is accepted, and
+tests assert it: P-521 and RSA over 4096 bits refused as identities, P-521
+and RSA-PSS keys "sent as no certificate" in `:request`. With `aws-lc-rs`:
+
+- Identities stay gated by teals's own check (`der::KeyKind::server_supported`),
+  which runs before rustls sees the key. It stays as it is, and only its
+  comment changes from "what `ring` can sign" to "the table of decision 7".
+- Client signature verification comes from the provider's
+  `signature_verification_algorithms`, used by both `AnyCertificate` and
+  `WebPkiClientVerifier`. In rustls 0.23.46 the `ring` provider verifies 14
+  algorithms: ECDSA P-256 and P-384 with SHA-256 or SHA-384, Ed25519, and
+  RSA PKCS#1 v1.5 and PSS with 2048-to-8192-bit `rsaEncryption` keys. The
+  `aws_lc_rs` provider adds 8: ECDSA P-256 and P-384 with SHA-512, the
+  three ECDSA P-521 algorithms, and ML-DSA-44, -65 and -87. teals sets this
+  field to a fixed table of the same 14, both the list and the
+  scheme mapping, built from the algorithms `rustls-webpki` exports for
+  aws-lc-rs (`webpki::aws_lc_rs`). P-521 clients then still send no
+  certificate, and the advertised `signature_algorithms` do not change.
+  This needs `rustls-webpki` as a direct dependency, at the version rustls
+  locks. Gate evidence: with the provider switched and nothing pinned,
+  `certificate_request_by_mode` failed because the CertificateRequest
+  listed 0x0603 (ECDSA P-521) and 0x0904 to 0x0906 (ML-DSA). With the
+  pinned table it and every key-table test passed.
+
+Widening the table to match OTP more closely (P-521 identities and
+clients), or accepting ML-DSA client certificates, is a behaviour change of
+its own, with its own tests and gateway migration notes. It gets its own
+change.
+
+### 4. No `Teals.config/1` option
+
+Because rustls follows the client's preference, there is no preference
+left for a host to set. The only remaining switches are:
+
+- Turning the hybrid off. This would only help a client that breaks on the
+  ServerHello's 1,120-byte share or on the HelloRetryRequest it caused by
+  listing the hybrid first without sending a share for it. No such client
+  is known.
+- Requiring the hybrid. This would lock out OTP 27 and 28 clients by
+  default and Go programs built for modules before 1.24, among them clients
+  the gateway serves today.
+
+`Teals.config/1` refuses unknown options, so adding a `:key_exchange`
+option later is compatible if a host needs a policy. Until then the
+supported set is documented in `Teals.config/1` and the README.
+
+### 5. Release builds use the bundled AWS-LC, built with `cc`
+
+aws-lc-sys looks for a system AWS-LC (through `OPENSSL_DIR`,
+`OPENSSL_LIB_DIR`/`OPENSSL_INCLUDE_DIR` or pkg-config) before building its
+own, and uses CMake when the `cc` builder cannot be used. `release.sh`
+exports `AWS_LC_SYS_USE_SYSTEM=0` and `AWS_LC_SYS_CMAKE_BUILDER=0`. A
+release artifact then always contains the AWS-LC from `Cargo.lock`, and a
+runner change that would need CMake fails the build instead of changing
+how it is made. Consumers' source builds keep aws-lc-sys's defaults. A
+host that links its own AWS-LC on purpose may do so.
+
+### 6. ASan keeps `asan.sh`'s route
+
+`asan.sh` already sets `CC_<target>` and `CFLAGS_<target>` with
+`-fsanitize=address` for `ring`. aws-lc-sys's `cc` builder reads the same
+variables (measured on macOS). The script keeps that route and adds a check
+that the AWS-LC library it linked is instrumented: a non-zero count of
+`__asan_report` references, so a builder change cannot silently drop
+coverage. AWS-LC's own `AWS_LC_SYS_SANITIZER=asan` is the fallback if Linux
+needs it; it would add CMake to the ASan job. Assembly is not instrumented,
+as with `ring`.
+
+### 7. Fuzzing reaches the hybrid
+
+The fuzz workspace follows `teals_core`'s provider. Its client
+(`core/fuzz/src/lib.rs`) takes the group it prefers from the input, either
+`X25519MLKEM768` or X25519, so `session` runs negotiate both. Random bytes almost never form a valid
+1,216-byte hybrid share, so `run.sh` gives the `handshake` target a seed: a
+ClientHello offering the hybrid, written by the fuzz client before the run.
+It is generated each time, not committed.
+
+### 8. Interoperability evidence through teals
+
+- Rust tests in `teals_core` use a rustls client: the hybrid when the client
+  prefers it, X25519 when it lists X25519 first, a HelloRetryRequest when it
+  lists the hybrid first without a share, a hybrid-only client, and a
+  corrupted hybrid share failing with an alert and no panic.
+- The Go interoperability client reports `ConnectionState().CurveID`
+  (Go 1.25), and an Elixir test asserts `X25519MLKEM768`.
+- The OTP `ssl` client of the existing tests (OTP 27, pinned) asserts that
+  it still connects. It cannot report the group.
+
+## Risks / Trade-offs
+
+- **A larger C dependency in the BEAM**: a memory fault, or an abort inside
+  AWS-LC, stops the VM. `panic = "unwind"` cannot catch C. → ASan and
+  fuzzing as in decisions 6 and 7, and advisories through cargo-deny.
+  AWS-LC is the library behind aws-lc-rs and AWS's TLS stacks, and the
+  provider rustls recommends for full features.
+- **glibc floor**: measured unchanged at `GLIBC_2.34` (gate 1.1). The
+  `release.sh` line that prints it keeps a later AWS-LC bump visible.
+- **Weak allocator hooks on Linux**: the Linux libraries import four weak,
+  unprefixed symbols, `OPENSSL_memory_alloc`, `_realloc`, `_free` and
+  `_get_size`. AWS-LC routes all its allocations through them when they are
+  defined. If any library loaded into the BEAM defines them globally, for
+  example a program embedding BoringSSL or AWS-LC with custom allocators,
+  the dynamic linker binds teals's AWS-LC to that allocator. OpenSSL does
+  not define them. The macOS library has no such imports. → Task 3.6
+  checks whether AWS-LC can be built without the hooks or the symbols kept
+  local, and otherwise documents the behaviour.
+- **Source builds on unusual targets now need CMake and libclang** →
+  documented in the README. The three release targets, Intel macOS and musl
+  Linux have pre-generated bindings.
+- **Bigger handshakes**: the client's hybrid share is 1,216 bytes and ours
+  1,120, plus one ML-KEM encapsulation per hybrid handshake, on the dirty
+  CPU scheduler that already runs handshake input. → rerun the handshake
+  and memory load tests with a client that negotiates the hybrid (task 4.3).
+- **An extra round trip** for a client that lists the hybrid first but sends
+  only a classical share. → It asked for the hybrid. Covered by a test, and
+  no known gateway client does this.
+- **ML-KEM is young**: the hybrid keeps X25519's strength if ML-KEM falls.
+  The codepoint (0x11EC) is IANA-registered and its draft
+  (draft-ietf-tls-ecdhe-mlkem) is the one rustls implements. rustls
+  upgrades follow it.
+- **Wrong evidence about clients**: OTP 28's and the browsers' behaviour is
+  read, not measured. → The design claims only what the Go and OTP 27 runs
+  showed, and the spec scenarios use those clients.
+
+## Migration Plan
+
+1. Run the gates (task group 1) on this change's branch. If any fails,
+   record the result in tasks.md and bring it to the maintainer before
+   building further.
+2. Land the provider switch, tests and build changes in one release (a
+   minor version, since the native dependency changes). No consumer change
+   is needed. The CHANGELOG names the new C library, the size change and
+   the glibc floor.
+3. Rollback: the previous release, or reverting the change, restores `ring`.
+   Clients fall back to X25519 without noticing.
+
+## Open Questions
+
+- Whether OTP 29's client sends a key share for `x25519mlkem768` or only
+  for X25519. It changes only whether OTP 29 clients pay a
+  HelloRetryRequest, not what is built. Task 4.2 records it if an OTP 29
+  is at hand.
