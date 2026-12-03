@@ -216,7 +216,9 @@ defmodule Teals.NativeConnectionTest do
   # Reads like read_bytes/4 and asserts the connection produces no ciphertext.
   # The NIF is built with panic = "unwind" (a compile_error! refuses anything
   # else), so Rustler catches the panic and raises :nif_panicked. The panic
-  # message Rust prints on stderr is expected.
+  # message Rust prints on stderr is expected. Release artifacts leave out the
+  # test-panic NIF.
+  @tag :test_panic
   test "a panic raises in the caller while another connection keeps working", ctx do
     {_sock, victim, _tls} = open(ctx)
     {sock, conn, tls} = open(ctx)
@@ -231,6 +233,13 @@ defmodule Teals.NativeConnectionTest do
     {:ok, out} = Native.encrypt(conn, "still working")
     :ok = :gen_tcp.send(sock, out)
     assert {:ok, "still working"} = :ssl.recv(tls, 0, 5000)
+  end
+
+  # Run only against a release artifact (MIX_ENV=artifact): it was built
+  # without the test-panic feature, so the stub remains.
+  @tag :release_artifact
+  test "a release artifact has no test-panic NIF" do
+    assert catch_error(Native.connection_panic(make_ref())) == :nif_not_loaded
   end
 
   defp read_silently(sock, conn, size, acc \\ "") do

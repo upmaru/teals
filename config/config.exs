@@ -16,3 +16,12 @@ if config_env() == :asan do
     skip_compilation?: true,
     load_from: {:teals, "priv/asan/teals_nif"}
 end
+
+# native/teals_nif/test_artifact.sh unpacks a release artifact, the stripped
+# library a consumer downloads, into priv/artifact and runs the tests with
+# MIX_ENV=artifact, which loads it as it is.
+if config_env() == :artifact do
+  config :teals, Teals.Native,
+    skip_compilation?: true,
+    load_from: {:teals, "priv/artifact/teals_nif"}
+end

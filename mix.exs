@@ -46,7 +46,7 @@ defmodule Teals.MixProject do
   end
 
   # Test helpers shared between test modules.
-  defp elixirc_paths(env) when env in [:test, :asan], do: ["lib", "test/support"]
+  defp elixirc_paths(env) when env in [:test, :asan, :artifact], do: ["lib", "test/support"]
   defp elixirc_paths(_env), do: ["lib"]
 
   # Ranges, not exact pins: consumers resolve exact versions in their own
@@ -60,7 +60,7 @@ defmodule Teals.MixProject do
       {:ranch, "~> 2.2", optional: true},
       {:cowboy, "~> 2.12", optional: true},
       # Tests read the client certificate through Plug as well as Cowboy.
-      {:plug_cowboy, "~> 2.7", only: [:test, :asan]},
+      {:plug_cowboy, "~> 2.7", only: [:test, :asan, :artifact]},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false}
     ]
