@@ -6,8 +6,9 @@
 # per-connection protocol (bench/client/main.go); only the TLS calls differ.
 # The Go client drives both from its own OS process. Each scenario runs
 # BENCH_ROUNDS times (default 5), alternating the servers, and the median is
-# reported. CPU is the VM's CPU time per operation, with scheduler busy-waiting
-# off so that it counts work, not spinning.
+# reported, memory per idle connection included. CPU is the VM's CPU time per
+# operation over the client's timed interval, with scheduler busy-waiting off
+# so that it counts work, not spinning.
 
 defmodule Bench do
   @fixtures Path.expand("../test/fixtures/identity", __DIR__)
@@ -177,15 +178,55 @@ defmodule Bench do
     ["-addr", "127.0.0.1:#{server.port}", "-ca", server.ca] ++ Enum.map(args, &to_string/1)
   end
 
-  # Runs the client to completion; returns its summary and the VM's CPU time.
+  # Runs the client to completion; returns its summary and the VM's CPU time
+  # over the client's timed interval, which leaves out opening the
+  # connections of the transfer and echo scenarios.
   def run(client, server, args) do
+    port =
+      Port.open({:spawn_executable, client}, [
+        :binary,
+        :exit_status,
+        :stderr_to_stdout,
+        line: 65_536,
+        args: client_args(server, args)
+      ])
+
+    await_line(port, "ready")
     {_, _} = :erlang.statistics(:runtime)
-    {output, status} = System.cmd(client, client_args(server, args), stderr_to_stdout: true)
+    Port.command(port, "\n")
+    result = await_result(port)
     {_, cpu_ms} = :erlang.statistics(:runtime)
-    if status != 0, do: raise("client failed: #{output}")
-    result = output |> String.split("\n", trim: true) |> List.last() |> :json.decode()
     if result["errors"] > 0, do: raise("client errors: #{inspect(result)}")
     Map.put(result, "cpu_ms", cpu_ms)
+  end
+
+  defp await_line(port, line) do
+    receive do
+      {^port, {:data, {:eol, ^line}}} -> :ok
+      {^port, {:data, {_, other}}} -> raise "client: #{other}"
+      {^port, {:exit_status, status}} -> raise "client exited with #{status}"
+    after
+      120_000 -> raise "no #{inspect(line)} from the client"
+    end
+  end
+
+  defp await_result(port) do
+    receive do
+      {^port, {:data, {:eol, "{" <> _ = line}}} ->
+        receive do
+          {^port, {:exit_status, 0}} -> :json.decode(line)
+        after
+          10_000 -> raise "the client did not exit"
+        end
+
+      {^port, {:data, {_, other}}} ->
+        raise "client: #{other}"
+
+      {^port, {:exit_status, status}} ->
+        raise "client exited with #{status}"
+    after
+      600_000 -> raise "no summary from the client"
+    end
   end
 
   # Opens n idle connections and measures the VM's growth per connection.
@@ -304,12 +345,24 @@ IO.puts(
     "#{List.first(:crypto.info_lib()) |> elem(2)}, #{rounds} rounds\n"
 )
 
+# Medians over the rounds, alternating the servers.
 memory =
-  Map.new(impls, fn impl ->
+  for _round <- 1..rounds, impl <- impls do
     server = Bench.start_server(impl, Bench.identity("ec-p256"))
     m = Bench.hold(client, server, held)
     Bench.stop_server(server)
     {impl, m}
+  end
+  |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+  |> Map.new(fn {impl, ms} ->
+    median = fn key ->
+      case Enum.map(ms, & &1[key]) do
+        [nil | _] -> nil
+        values -> Bench.median(values)
+      end
+    end
+
+    {impl, Map.new(["beam", "native", "processes"], &{&1, median.(&1)})}
   end)
 
 IO.puts("Idle connections (#{held}), per connection:")

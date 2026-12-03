@@ -12,7 +12,9 @@
 //   - 'p': the client sends n bytes and the server sends them back, again and
 //     again.
 //
-// The last line printed is a JSON summary.
+// Except in hold mode, the client prints "ready" once its connections are
+// open and starts timing at the next line on stdin. The last line printed is a
+// JSON summary.
 package main
 
 import (
@@ -264,10 +266,21 @@ func main() {
 		// No session cache: every handshake is a full one.
 	}}
 
+	// ready says that setup is done and waits for a line on stdin, so that the
+	// caller measures the same interval as the client's timer.
+	stdin := bufio.NewReader(os.Stdin)
+	ready := func() {
+		fmt.Println("ready")
+		if _, err := stdin.ReadString('\n'); err != nil {
+			fatal(err)
+		}
+	}
+
 	var ops, bytes int64
 	var seconds float64
 	switch *mode {
 	case "handshake":
+		ready()
 		begin := time.Now()
 		ops = b.handshakes(*conns, *parallel)
 		seconds = time.Since(begin).Seconds()
@@ -276,6 +289,7 @@ func main() {
 		if err != nil {
 			fatal(err)
 		}
+		ready()
 		begin := time.Now()
 		switch *mode {
 		case "download":
@@ -296,7 +310,7 @@ func main() {
 			fatal(err)
 		}
 		fmt.Println("connected")
-		bufio.NewReader(os.Stdin).ReadString('\n')
+		stdin.ReadString('\n')
 		for _, c := range cs {
 			c.Close()
 		}
