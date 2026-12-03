@@ -751,6 +751,29 @@ defmodule Teals.ConnectionTest do
       assert_receive {:teals, ^socket, "more"}, 5000
     end
 
+    test "a recv that times out after another process set active hands over to it", ctx do
+      {socket, tls} = open(ctx)
+
+      spawn(fn ->
+        Process.sleep(100)
+        :ok = Teals.setopts(socket, active: true)
+      end)
+
+      assert Teals.recv(socket, 0, 300) == {:error, :timeout}
+      :ok = :ssl.send(tls, "after the timeout")
+      assert_receive {:teals, ^socket, "after the timeout"}, 5000
+    end
+
+    test "turned off while the peer is idle, a polling recv still reads", ctx do
+      {socket, tls} = open(ctx)
+      assert Teals.setopts(socket, active: true) == :ok
+      assert Teals.setopts(socket, active: false) == :ok
+      assert Teals.recv(socket, 0, 0) == {:error, :timeout}
+
+      :ok = :ssl.send(tls, "read after the poll")
+      assert Teals.recv(socket, 0, 5000) == {:ok, "read after the poll"}
+    end
+
     test "active: :once delivers one message, then waits for the next arm", ctx do
       {socket, tls} = open(ctx)
       :ok = :ssl.send(tls, "one")

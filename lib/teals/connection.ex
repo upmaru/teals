@@ -302,11 +302,12 @@ defmodule Teals.Connection do
     {:stop, :normal, state}
   end
 
-  # Nothing waits any more, so reading stops; a delivery already on its way
-  # is kept for the next recv.
+  # Nothing waits any more: reading stops, unless another process made the
+  # socket active while the recv waited, and then the owner gets the rest as
+  # messages. A delivery already on its way is kept for the next recv.
   def handle_info({:recv_timeout, ref}, %{recv: {from, _, {ref, _}}} = state) do
     GenServer.reply(from, {:error, :timeout})
-    {:noreply, disarm(%{state | recv: nil})}
+    {:noreply, serve(%{state | recv: nil})}
   end
 
   def handle_info({:send_timeout, token}, state) do
@@ -410,7 +411,7 @@ defmodule Teals.Connection do
   defp progress(state), do: serve(state)
 
   # A waiting recv first, else an active owner.
-  defp serve(%{recv: nil} = state), do: drained(deliver(state))
+  defp serve(%{recv: nil} = state), do: drained(idle(deliver(state)))
 
   # Another process may have made the socket active while the recv waited:
   # once the recv is answered, the owner gets the rest as messages.
@@ -521,6 +522,11 @@ defmodule Teals.Connection do
   defp count(state), do: state
 
   defp passive(state), do: notify(%{state | active: false}, {:teals_passive, state.socket})
+
+  # When nothing wants data, TCP is not read: a pending `active: :once` read
+  # would hold back the peer and make a later polling recv fail with :einval.
+  defp idle(%{active: false, recv: nil, phase: :open} = state), do: disarm(state)
+  defp idle(state), do: state
 
   # The end of reading disarms the socket, without a passive message. Read
   # EOF is reported again on every arm while writing is open; any other end
