@@ -105,6 +105,26 @@ macOS arm64: an Apple M4 Max (16 cores); OTP's crypto uses OpenSSL 3.5.7.
   10 KiB in rustls (measured on macOS), against 28 KiB in the BEAM for
   `:ssl`.
 
+The VM's CPU time per operation, teals / `:ssl` (below 1 is less CPU for
+teals). It counts every thread of the VM, so it includes rustls in teals's NIF
+and OpenSSL in OTP's crypto NIF, and not the client; scheduler busy-waiting
+was off.
+
+| Scenario | Linux x86_64 | macOS arm64 |
+| --- | ---: | ---: |
+| Handshake, ECDSA P-256 | 0.35 | 0.41 |
+| Handshake, RSA 2048 | 0.43 | 0.51 |
+| Upload, 16 connections | 0.63 | 0.81 |
+| Upload, 1 connection | 0.92 | 1.20 |
+| Download, 1 connection | 1.15 | 1.07 |
+| Download, 16 connections | 0.90 | 1.02 |
+| Echo 64 B, 1 connection | 0.87 | 1.00 |
+| Echo 64 B, 64 connections | 0.94 | 1.24 |
+
+teals takes a third to a half of `:ssl`'s CPU per handshake and less for
+uploads on many connections; otherwise the two are within about a quarter of
+each other, either way.
+
 These are loopback figures; run `mise run bench` on your own hardware.
 
 ## Development
