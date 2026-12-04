@@ -77,6 +77,12 @@ no pull request.
   loaded the stripped artifact through its checksum file, with zero failures.
 
 - [ ] 3.2 glibc floor and exports: `release.sh` keeps printing the newest `GLIBC_` version on Linux. Print the defined dynamic symbols and fail if an export other than `nif_init` or `teals_nif_nif_init` appears. Apply the separate allocator import check in task 3.6. Write the measured floor from the release workflow into design decision 5, the README and the CHANGELOG. Verify: the workflow log for both Linux targets.
+
+  In local Debian 12 containers, both architectures needed at most
+  `GLIBC_2.34`, exported only the two NIF symbols and had no dynamic crypto
+  dependency. Both Rust suites passed all 34 tests. The compressed NIFs were
+  about 1.50 MB (x86_64) and 1.36 MB (arm64). The local macOS arm64 artifact
+  was about 1.38 MB.
 - [ ] 3.3 ASan for AWS-LC: in `asan.sh`, retain the target-specific clang flags demonstrated by gate 1.2. Build the Rust test executable and the NIF used by the Elixir suite before either suite runs. Identify each linked AWS-LC archive from its build's link inputs. Fail before running either suite if either archive cannot be identified, is missing, or has no `__asan_report*` references. Update the script and CI comments to describe AWS-LC. Verify: `mise run asan` passes on both CI runners. Negative checks cover an uninstrumented linked archive and a missing linked archive while a stale instrumented archive is present. Both checks must fail before any tests run.
 
   Local macOS arm64 run verified both linked archives and passed 34 Rust
