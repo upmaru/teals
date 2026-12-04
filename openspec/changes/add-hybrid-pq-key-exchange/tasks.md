@@ -71,40 +71,41 @@ no pull request.
 
 ## 3. Build, sanitizer, fuzzing and dependency checks
 
-- [ ] 3.1 C toolchain for release builds. AWS-LC needs a C compiler on every release target, as `ring` did; the macOS 15 and Ubuntu 22.04 runners have one. It does not need CMake while aws-lc-sys has pre-generated bindings for the target. In `release.sh`, export `AWS_LC_SYS_USE_SYSTEM=0` and `AWS_LC_SYS_CMAKE_BUILDER=0` before `cargo build`, so a release links only the bundled AWS-LC and fails rather than switching to CMake. If gate 1.1 found a runner that needs CMake, install it in `release.yml` instead, and record why in design decision 5. Verify: a local `release.sh aarch64-apple-darwin` with `OPENSSL_DIR` set to an OpenSSL installation still builds from the bundled AWS-LC (no "Auto-detected system-installed AWS-LC" warning), and the release workflow passes.
+- [x] 3.1 C toolchain for release builds: `release.sh` forces bundled static AWS-LC and the `cc` builder. The [Release workflow](https://github.com/upmaru/teals/actions/runs/47407821967) built all three targets with these settings. It generated the checksum file and passed the packaged NIF suites on [macOS arm64](https://github.com/upmaru/teals/actions/runs/47407821967/job/145303729980), [Linux x86_64](https://github.com/upmaru/teals/actions/runs/47407821967/job/145303729962) and [Linux arm64](https://github.com/upmaru/teals/actions/runs/47407821967/job/145303729911), with 179, 196 and 196 tests and zero failures.
 
   Local macOS arm64 build passed with `OPENSSL_DIR` set. The suite
   loaded the stripped artifact through its checksum file, with zero failures.
 
-- [ ] 3.2 glibc floor and exports: verify `GLIBC_2.34` and only `nif_init` and `teals_nif_nif_init` in the final Linux release artifacts, and record the measurements in the design, README and CHANGELOG. Both Linux builds in the [initial Release run](https://github.com/upmaru/teals/actions/runs/47405395155) passed these checks. Repeat them after the linker correction in task 3.6.
+- [x] 3.2 glibc floor and exports: after the linker correction, the [Linux x86_64](https://github.com/upmaru/teals/actions/runs/47407821967/job/145302980632) and [Linux arm64](https://github.com/upmaru/teals/actions/runs/47407821967/job/145302980664) Release jobs both reported `GLIBC_2.34` and only the `nif_init` and `teals_nif_nif_init` exports. The design, README and CHANGELOG record the measurements.
 
-  The hosted `.tar.gz` files measured 1,506,603 bytes (Linux x86_64),
-  1,369,047 bytes (Linux arm64), and 1,373,737 bytes (macOS arm64).
+  The hosted `.tar.gz` files measured 1,506,613 bytes (Linux x86_64),
+  1,370,676 bytes (Linux arm64), and 1,373,736 bytes (macOS arm64).
   All three matched the hosted checksum artifact. In local Debian 12
   containers, both Linux architectures reported the same floor and had
   no dynamic crypto dependency. Both local Rust suites passed 34 tests.
-- [x] 3.3 ASan for AWS-LC: `asan.sh` identifies and verifies the linked AWS-LC archive for each build before either suite starts. Hosted [Ubuntu 24.04](https://github.com/upmaru/teals/actions/runs/47405395275/job/145294485529) and [macOS 15](https://github.com/upmaru/teals/actions/runs/47405395275/job/145294485634) logs show both archive checks before 34 passing Rust tests on each runner and passing Elixir suites with 196 and 179 tests, respectively.
+- [x] 3.3 ASan for AWS-LC: `asan.sh` identifies and verifies the linked AWS-LC archive for each build before either suite starts. Hosted [Ubuntu 24.04](https://github.com/upmaru/teals/actions/runs/47407822113/job/145302980143) and [macOS 15](https://github.com/upmaru/teals/actions/runs/47407822113/job/145302979718) logs show both archive checks before 34 passing Rust tests on each runner and passing Elixir suites with 196 and 179 tests, respectively.
 
   Local macOS arm64 run verified both linked archives and passed 34 Rust
   tests and the Elixir suite. The uninstrumented and missing archive probes
   both exited before either suite, despite an instrumented archive elsewhere
   in the target directory.
 
-- [x] 3.4 Fuzz targets: the fuzz client takes its preference (`X25519MLKEM768` or X25519) from the input. The fuzz crate's library test confirms both negotiate. `run.sh` generates an ignored hybrid ClientHello for the `handshake` corpus. The library test and the 60-second run of each target passed on macOS arm64. The [hosted Ubuntu fuzz job](https://github.com/upmaru/teals/actions/runs/47405395275/job/145294485691) also passed all three targets.
+- [x] 3.4 Fuzz targets: the fuzz client takes its preference (`X25519MLKEM768` or X25519) from the input. The fuzz crate's library test confirms both negotiate. `run.sh` generates an ignored hybrid ClientHello for the `handshake` corpus. The library test and the 60-second run of each target passed on macOS arm64. The [hosted Ubuntu fuzz job](https://github.com/upmaru/teals/actions/runs/47407822113/job/145302980428) also passed all three targets.
 - [x] 3.5 cargo-deny licences: `deny.toml` describes aws-lc-rs and aws-lc-sys. The locked crates fit the existing allow list. `mise run deny` passed for both lockfiles with the existing unused `libfuzzer-sys` exception warning in the NIF workspace. `mise run check` passed on macOS arm64.
 
-- [ ] 3.6 Linux allocator isolation: `release.sh` resolves the optional AWS-LC allocator hooks locally and rejects any remaining unresolved `OPENSSL_memory_*` import, including weak imports, before upload. Verify both hosted Linux builds and artifact suites after the linker correction.
+- [x] 3.6 Linux allocator isolation: `release.sh` resolves the optional AWS-LC allocator hooks locally with LLD and rejects any remaining unresolved `OPENSSL_memory_*` import, including weak imports, before upload. The Linux build logs linked in task 3.2 show that both artifacts passed the `objdump -T` check. Both packaged NIF suites linked in task 3.1 passed.
 
   The guard rejected the saved x86_64 gate artifact and printed all four
   weak imports. The [initial arm64 artifact suite](https://github.com/upmaru/teals/actions/runs/47405395155/job/145296487718)
   and [its retry](https://github.com/upmaru/teals/actions/runs/47405395155/job/145298240269)
   exited with `SIGILL`. GNU ld on arm64 left four relative relocations
-  where the allocator hook pointers should have stayed null. Pinning
-  rustc's bundled LLD preserves the null values during loading.
+  where the allocator hook pointers should have stayed null. The corrected
+  hosted arm64 artifact has zero such relocations and passed the full
+  artifact suite.
 
 ## 4. Interoperability and load
 
-- [x] 4.1 Hybrid-capable client: `test/go_client` reports `ConnectionState().CurveID`. The Go tests assert `X25519MLKEM768` by default and X25519 with `GODEBUG=tlsmlkem=0`. The hosted [Ubuntu 24.04](https://github.com/upmaru/teals/actions/runs/47405395275/job/145294485495) and [macOS 15](https://github.com/upmaru/teals/actions/runs/47405395275/job/145294485739) library jobs ran the Go tests with zero failures.
+- [x] 4.1 Hybrid-capable client: `test/go_client` reports `ConnectionState().CurveID`. The Go tests assert `X25519MLKEM768` by default and X25519 with `GODEBUG=tlsmlkem=0`. The hosted [Ubuntu 24.04](https://github.com/upmaru/teals/actions/runs/47407822113/job/145302980285) and [macOS 15](https://github.com/upmaru/teals/actions/runs/47407822113/job/145302980034) library jobs ran the Go tests with zero failures.
 
   Both Go 1.25.14 cases passed on macOS arm64, from source and against the
   stripped release artifact. Both clients read the reply after sending

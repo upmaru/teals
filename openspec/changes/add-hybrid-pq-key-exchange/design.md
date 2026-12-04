@@ -247,6 +247,11 @@ loader filled them with the NIF's load address and the artifact crashed.
 The packaged NIF tests exercise the allocator after loading and catch
 this failure as well as the dynamic symbol checks at build time.
 
+The corrected Ubuntu 22.04 x86_64 and arm64 builds in
+[Release run 47407821967](https://github.com/upmaru/teals/actions/runs/47407821967)
+both reported `GLIBC_2.34`, only the two NIF entry points, and zero
+unresolved AWS-LC allocator hooks.
+
 Revisit the provider as a separate build choice if a deployment requires
 an artifact without AWS-LC, or if AWS-LC cannot pass the required release
 gates. Rustls accepts a provider at server configuration time, so an
