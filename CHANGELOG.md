@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+- TLS 1.3 adds hybrid `X25519MLKEM768` key exchange alongside X25519,
+  P-256 and P-384. Negotiation follows client preference and uses the
+  existing certificate policy.
+- The rustls provider switches from `ring` to statically bundled AWS-LC in
+  precompiled builds. Compressed artifacts are about 1.38 MB on macOS arm64,
+  1.50 MB on Linux x86_64, and 1.36 MB on Linux arm64. Linux requires glibc
+  2.34 or later. Source builds need a C compiler, with CMake and libclang
+  also needed on targets without pre-generated bindings.
+
 ## 0.1.0
 
 The first release: TLS 1.3 server sockets that keep half-close, backed by

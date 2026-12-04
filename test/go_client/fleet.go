@@ -44,6 +44,7 @@ type fleet struct {
 	completed  int
 	errors     map[string]int
 	handshakes []time.Duration
+	groups     map[string]int
 	modes      map[string]int
 	bytes      int64
 }
@@ -53,6 +54,7 @@ type fleetResult struct {
 	Completed int            `json:"completed"`
 	Failed    int            `json:"failed"`
 	Errors    map[string]int `json:"errors"`
+	Groups    map[string]int `json:"groups"`
 	Modes     map[string]int `json:"modes"`
 	Bytes     int64          `json:"bytes"`
 	Seconds   float64        `json:"seconds"`
@@ -73,6 +75,7 @@ func newFleet(addr, ca string, parallel int) (*fleet, error) {
 		parallel: max(parallel, 1),
 		start:    time.Now(),
 		errors:   map[string]int{},
+		groups:   map[string]int{},
 		modes:    map[string]int{},
 	}, nil
 }
@@ -81,11 +84,13 @@ func newFleet(addr, ca string, parallel int) (*fleet, error) {
 func (f *fleet) open(deadline time.Time) (*client, error) {
 	begin := time.Now()
 	c, err := connect(f.addr, f.roots, deadline)
+	elapsed := time.Since(begin)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.started++
 	if err == nil {
-		f.handshakes = append(f.handshakes, time.Since(begin))
+		f.handshakes = append(f.handshakes, elapsed)
+		f.groups[c.tls.ConnectionState().CurveID.String()]++
 	}
 	return c, err
 }
@@ -121,6 +126,7 @@ func (f *fleet) report() {
 		Completed:    f.completed,
 		Failed:       failed,
 		Errors:       f.errors,
+		Groups:       f.groups,
 		Modes:        f.modes,
 		Bytes:        f.bytes,
 		Seconds:      time.Since(f.start).Seconds(),

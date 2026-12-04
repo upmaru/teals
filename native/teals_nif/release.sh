@@ -31,8 +31,21 @@ case "$target" in
   *) echo "not a release target: $target" >&2; exit 1 ;;
 esac
 
-cargo build --manifest-path native/teals_nif/Cargo.toml --locked --release \
-  --package teals_nif --target "$target"
+# Link the bundled static library with the cc builder.
+export AWS_LC_SYS_USE_SYSTEM=0 AWS_LC_SYS_CMAKE_BUILDER=0 AWS_LC_SYS_STATIC=1
+
+build=(cargo rustc --manifest-path native/teals_nif/Cargo.toml --locked --release
+  --package teals_nif --target "$target")
+if [[ "$target" == *-linux-gnu ]]; then
+  # These weak references select optional allocator overrides in AWS-LC.
+  # Resolve them to null locally so AWS-LC uses its own allocator path.
+  build+=(--
+    "-Clink-arg=-Wl,--defsym=OPENSSL_memory_alloc=0"
+    "-Clink-arg=-Wl,--defsym=OPENSSL_memory_realloc=0"
+    "-Clink-arg=-Wl,--defsym=OPENSSL_memory_free=0"
+    "-Clink-arg=-Wl,--defsym=OPENSSL_memory_get_size=0")
+fi
+"${build[@]}"
 
 name="libteals_nif-v$version-nif-$nif_version-$target.so"
 mkdir -p "$out"
@@ -41,8 +54,25 @@ trap 'rm -rf "$staging"' EXIT
 cp "native/teals_nif/target/$target/release/$built" "$staging/$name"
 
 if [[ "$target" == *-linux-gnu ]]; then
-  glibc="$(objdump -T "$staging/$name" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)"
+  symbols="$(objdump -T "$staging/$name")"
+  allocator_imports="$(awk '/[[:space:]]\*UND\*[[:space:]]/ && $NF ~ /^OPENSSL_memory_/ { print }' <<<"$symbols")"
+  if [[ -n "$allocator_imports" ]]; then
+    echo "Unresolved AWS-LC allocator hooks in $name:" >&2
+    echo "$allocator_imports" >&2
+    exit 1
+  fi
+  echo "$name has no unresolved AWS-LC allocator hooks (objdump -T)"
+  glibc="$(grep -o 'GLIBC_[0-9.]*' <<<"$symbols" | sort -uV | tail -n 1)"
   echo "$name needs $glibc"
+  exports="$(nm -D --defined-only "$staging/$name" | awk 'NF { print $NF }' | sort)"
+else
+  exports="$(nm -gUj "$staging/$name" | sed 's/^_//' | sort)"
+fi
+printf 'Defined dynamic symbols in %s:\n%s\n' "$name" "$exports"
+unexpected="$(awk 'NF && $0 !~ /^(nif_init|teals_nif_nif_init)$/ { print }' <<<"$exports")"
+if [[ -n "$unexpected" ]]; then
+  printf 'Unexpected exports in %s:\n%s\n' "$name" "$unexpected" >&2
+  exit 1
 fi
 
 tar -czf "$out/$name.tar.gz" -C "$staging" "$name"

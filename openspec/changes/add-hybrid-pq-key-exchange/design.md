@@ -226,13 +226,16 @@ groups from that listener's list. The provider can remain AWS-LC.
 aws-lc-sys looks for a system AWS-LC (through `OPENSSL_DIR`,
 `OPENSSL_LIB_DIR`/`OPENSSL_INCLUDE_DIR` or pkg-config) before building its
 own, and uses CMake when the `cc` builder cannot be used. `release.sh`
-exports `AWS_LC_SYS_USE_SYSTEM=0` and `AWS_LC_SYS_CMAKE_BUILDER=0`. A
+exports `AWS_LC_SYS_USE_SYSTEM=0`, `AWS_LC_SYS_CMAKE_BUILDER=0` and
+`AWS_LC_SYS_STATIC=1`. A
 release artifact then always contains the AWS-LC from `Cargo.lock`, and a
 runner change that would need CMake fails the build instead of changing
 how it is made. Consumers' source builds keep aws-lc-sys's defaults. A
 host that links its own AWS-LC on purpose may do so.
 
 Both precompiled Linux artifacts must also pass a dynamic symbol check.
+`release.sh` resolves the four optional allocator hooks to null at the
+final NIF link, so AWS-LC uses its built-in allocation path.
 `release.sh` fails before upload if an unresolved `OPENSSL_memory_*`
 allocator hook appears, even as a weak import. If the bundled build cannot
 isolate the allocator within the project's native-code constraints, task
@@ -294,6 +297,39 @@ It is generated each time, not committed.
   same machine for `ring` with X25519, AWS-LC with X25519, and AWS-LC with
   `X25519MLKEM768`. Use the same client build and workload settings.
   Assert each run's negotiated group using the Go client's `CurveID`.
+
+### Local load comparison
+
+On macOS 27.2.1 arm64 (Apple M4 Max, 16 schedulers), a single pass of
+`mise run load` per configuration used the same Go 1.25.14 binary, 1,000
+connections per case and a 30-second mixed run. The `ring` baseline came
+from teals at commit `6a21243` with the same Go fleet assertions. Every
+measured connection negotiated the expected group and all six load tests
+passed in each configuration.
+
+Memory per connection in KiB with the P-384 identity:
+
+| Memory | ring / X25519 | AWS-LC / X25519 | AWS-LC / X25519MLKEM768 |
+| --- | ---: | ---: | ---: |
+| Idle RSS | 13.7 | 10.7 | 11.1 |
+| Idle BEAM | 13.2 | 13.1 | 14.1 |
+| Idle native | 6.3 | 6.4 | 10.4 |
+| RSS after 64 KiB each way | 80.6 | 76.0 | 76.2 |
+| BEAM after 64 KiB each way | 12.6 | 12.5 | 13.1 |
+| Native after 64 KiB each way | 18.3 | 18.2 | 18.4 |
+
+At 64 concurrent connections, each cell gives connections per second
+and client handshake median and 99th percentile in milliseconds.
+
+| Identity | ring / X25519 | AWS-LC / X25519 | AWS-LC / X25519MLKEM768 |
+| --- | ---: | ---: | ---: |
+| ECDSA P-256 | 8,882 / 2.4 / 7.5 | 9,234 / 2.0 / 8.0 | 7,452 / 3.2 / 8.8 |
+| ECDSA P-384 | 6,038 / 4.0 / 16.7 | 6,028 / 3.4 / 11.0 | 5,671 / 4.2 / 14.0 |
+| RSA-2048 | 8,650 / 2.5 / 8.8 | 8,448 / 2.5 / 8.4 | 6,184 / 3.5 / 33.0 |
+| RSA-4096 | 4,452 / 8.1 / 20.9 | 4,573 / 8.0 / 20.9 | 4,317 / 9.6 / 19.1 |
+
+The mixed run handled 4,921, 4,941 and 4,607 exchanges per second,
+respectively. No measured run reported a normal scheduler call over 100 ms.
 
 ## Risks / Trade-offs
 

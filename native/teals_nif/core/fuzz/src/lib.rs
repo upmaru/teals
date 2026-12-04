@@ -9,6 +9,7 @@ use teals_core::config::{Verify, build};
 use teals_core::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
+use teals_core::rustls::crypto::aws_lc_rs::{self, kx_group};
 use teals_core::rustls::crypto::{CryptoProvider, verify_tls13_signature};
 use teals_core::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use teals_core::rustls::{
@@ -25,9 +26,16 @@ pub fn server() -> Session {
     Session::new(Arc::new(config)).unwrap()
 }
 
-/// A TLS 1.3 client that trusts any server.
-pub fn client() -> ClientConnection {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+/// A TLS 1.3 client that trusts any server and offers both groups.
+pub fn client(prefer_hybrid: bool) -> ClientConnection {
+    let mut groups = vec![kx_group::X25519MLKEM768, kx_group::X25519];
+    if !prefer_hybrid {
+        groups.swap(0, 1);
+    }
+    let provider = Arc::new(CryptoProvider {
+        kx_groups: groups,
+        ..aws_lc_rs::default_provider()
+    });
     let config = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -38,6 +46,41 @@ pub fn client() -> ClientConnection {
     let mut client = ClientConnection::new(Arc::new(config), name).unwrap();
     client.set_buffer_limit(None);
     client
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::NamedGroup;
+
+    #[test]
+    fn session_can_negotiate_both_groups() {
+        for (prefer_hybrid, expected) in [
+            (false, NamedGroup::X25519),
+            (true, NamedGroup::X25519MLKEM768),
+        ] {
+            let mut client = client(prefer_hybrid);
+            let mut driver = Driver::new(server());
+            while client.is_handshaking() || driver.session.is_handshaking() {
+                let mut out = Vec::new();
+                while client.wants_write() {
+                    client.write_tls(&mut out).unwrap();
+                }
+                let response = driver.feed(&out, out.len());
+                let mut response = response.as_slice();
+                while !response.is_empty() {
+                    client.read_tls(&mut response).unwrap();
+                    client.process_new_packets().unwrap();
+                }
+            }
+            assert_eq!(
+                client
+                    .negotiated_key_exchange_group()
+                    .map(|group| group.name()),
+                Some(expected)
+            );
+        }
+    }
 }
 
 #[derive(Debug)]

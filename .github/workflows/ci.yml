@@ -29,7 +29,7 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
     # Jobs take under 3 min with a warm Cargo cache; a cold one builds rustls,
-    # ring and Rustler from source.
+    # AWS-LC and Rustler from source.
     timeout-minutes: 30
     env:
       # Hostile web settings: the library must ignore them.
@@ -79,7 +79,7 @@ jobs:
           install: false
       - run: mise trust && mise install
       - run: rustup toolchain install "$TEALS_NIGHTLY" --profile minimal
-      # Linux: clang 18 compiles ring's C code and its shared ASan runtime
+      # Linux: clang 18 compiles AWS-LC's C code and its shared ASan runtime
       # is loaded into the BEAM. macOS uses Xcode's clang and the toolchain's
       # runtime.
       - if: runner.os == 'Linux'
