@@ -39,7 +39,7 @@ optional `{:rustler, "~> 0.38"}` dependency. Targets without pre-generated
 AWS-LC bindings also need CMake and libclang.
 
 The precompiled NIFs include AWS-LC. The compressed artifacts are about
-1.38 MB for macOS arm64, 1.50 MB for Linux x86_64, and 1.36 MB for Linux
+1.37 MB for macOS arm64, 1.51 MB for Linux x86_64, and 1.37 MB for Linux
 arm64, an increase of about 0.6 MB per target over the `ring` builds.
 
 ## Usage

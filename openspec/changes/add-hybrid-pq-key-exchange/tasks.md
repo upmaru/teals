@@ -76,32 +76,35 @@ no pull request.
   Local macOS arm64 build passed with `OPENSSL_DIR` set. The suite
   loaded the stripped artifact through its checksum file, with zero failures.
 
-- [ ] 3.2 glibc floor and exports: `release.sh` keeps printing the newest `GLIBC_` version on Linux. Print the defined dynamic symbols and fail if an export other than `nif_init` or `teals_nif_nif_init` appears. Apply the separate allocator import check in task 3.6. Write the measured floor from the release workflow into design decision 5, the README and the CHANGELOG. Verify: the workflow log for both Linux targets.
+- [ ] 3.2 glibc floor and exports: verify `GLIBC_2.34` and only `nif_init` and `teals_nif_nif_init` in the final Linux release artifacts, and record the measurements in the design, README and CHANGELOG. Both Linux builds in the [initial Release run](https://github.com/upmaru/teals/actions/runs/47405395155) passed these checks. Repeat them after the linker correction in task 3.6.
 
-  In local Debian 12 containers, both architectures needed at most
-  `GLIBC_2.34`, exported only the two NIF symbols and had no dynamic crypto
-  dependency. Both Rust suites passed all 34 tests. The compressed NIFs were
-  about 1.50 MB (x86_64) and 1.36 MB (arm64). The local macOS arm64 artifact
-  was about 1.38 MB.
-- [ ] 3.3 ASan for AWS-LC: in `asan.sh`, retain the target-specific clang flags demonstrated by gate 1.2. Build the Rust test executable and the NIF used by the Elixir suite before either suite runs. Identify each linked AWS-LC archive from its build's link inputs. Fail before running either suite if either archive cannot be identified, is missing, or has no `__asan_report*` references. Update the script and CI comments to describe AWS-LC. Verify: `mise run asan` passes on both CI runners. Negative checks cover an uninstrumented linked archive and a missing linked archive while a stale instrumented archive is present. Both checks must fail before any tests run.
+  The hosted `.tar.gz` files measured 1,506,603 bytes (Linux x86_64),
+  1,369,047 bytes (Linux arm64), and 1,373,737 bytes (macOS arm64).
+  All three matched the hosted checksum artifact. In local Debian 12
+  containers, both Linux architectures reported the same floor and had
+  no dynamic crypto dependency. Both local Rust suites passed 34 tests.
+- [x] 3.3 ASan for AWS-LC: `asan.sh` identifies and verifies the linked AWS-LC archive for each build before either suite starts. Hosted [Ubuntu 24.04](https://github.com/upmaru/teals/actions/runs/47405395275/job/145294485529) and [macOS 15](https://github.com/upmaru/teals/actions/runs/47405395275/job/145294485634) logs show both archive checks before 34 passing Rust tests on each runner and passing Elixir suites with 196 and 179 tests, respectively.
 
   Local macOS arm64 run verified both linked archives and passed 34 Rust
   tests and the Elixir suite. The uninstrumented and missing archive probes
   both exited before either suite, despite an instrumented archive elsewhere
   in the target directory.
 
-- [x] 3.4 Fuzz targets: the fuzz client takes its preference (`X25519MLKEM768` or X25519) from the input. The fuzz crate's library test confirms both negotiate. `run.sh` generates an ignored hybrid ClientHello for the `handshake` corpus. The library test and the 60-second run of each target passed on macOS arm64.
+- [x] 3.4 Fuzz targets: the fuzz client takes its preference (`X25519MLKEM768` or X25519) from the input. The fuzz crate's library test confirms both negotiate. `run.sh` generates an ignored hybrid ClientHello for the `handshake` corpus. The library test and the 60-second run of each target passed on macOS arm64. The [hosted Ubuntu fuzz job](https://github.com/upmaru/teals/actions/runs/47405395275/job/145294485691) also passed all three targets.
 - [x] 3.5 cargo-deny licences: `deny.toml` describes aws-lc-rs and aws-lc-sys. The locked crates fit the existing allow list. `mise run deny` passed for both lockfiles with the existing unused `libfuzzer-sys` exception warning in the NIF workspace. `mise run check` passed on macOS arm64.
 
-- [ ] 3.6 Linux allocator isolation: build or link the bundled AWS-LC so neither Linux artifact has unresolved `OPENSSL_memory_*` allocator hooks, within the project's native-code constraints. Have `release.sh` inspect each artifact's dynamic symbol table and fail before upload on any such import, including weak imports. Verify: both Linux release workflow jobs pass and report the result of `objdump -T`; the check rejects a gate artifact that contains the weak imports recorded in task 1.1. If allocator isolation cannot be achieved, record the evidence and return the decision to the maintainer before releasing.
+- [ ] 3.6 Linux allocator isolation: `release.sh` resolves the optional AWS-LC allocator hooks locally and rejects any remaining unresolved `OPENSSL_memory_*` import, including weak imports, before upload. Verify both hosted Linux builds and artifact suites after the linker correction.
 
-  The local build for each Linux architecture passed the allocator check.
-  The same guard rejected the saved x86_64 gate artifact before archiving
-  it and printed all four weak imports.
+  The guard rejected the saved x86_64 gate artifact and printed all four
+  weak imports. The [initial arm64 artifact suite](https://github.com/upmaru/teals/actions/runs/47405395155/job/145296487718)
+  and [its retry](https://github.com/upmaru/teals/actions/runs/47405395155/job/145298240269)
+  exited with `SIGILL`. GNU ld on arm64 left four relative relocations
+  where the allocator hook pointers should have stayed null. Pinning
+  rustc's bundled LLD preserves the null values during loading.
 
 ## 4. Interoperability and load
 
-- [ ] 4.1 Hybrid-capable client: `test/go_client` (module `go 1.25`) reports `ConnectionState().CurveID`, and an Elixir interoperability test asserts `X25519MLKEM768`. The same client run with `GODEBUG=tlsmlkem=0` connects with X25519. Verify: `mix test` with the Go client tests included, in CI on Linux and macOS.
+- [x] 4.1 Hybrid-capable client: `test/go_client` reports `ConnectionState().CurveID`. The Go tests assert `X25519MLKEM768` by default and X25519 with `GODEBUG=tlsmlkem=0`. The hosted [Ubuntu 24.04](https://github.com/upmaru/teals/actions/runs/47405395275/job/145294485495) and [macOS 15](https://github.com/upmaru/teals/actions/runs/47405395275/job/145294485739) library jobs ran the Go tests with zero failures.
 
   Both Go 1.25.14 cases passed on macOS arm64, from source and against the
   stripped release artifact. Both clients read the reply after sending

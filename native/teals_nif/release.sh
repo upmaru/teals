@@ -37,9 +37,18 @@ export AWS_LC_SYS_USE_SYSTEM=0 AWS_LC_SYS_CMAKE_BUILDER=0 AWS_LC_SYS_STATIC=1
 build=(cargo rustc --manifest-path native/teals_nif/Cargo.toml --locked --release
   --package teals_nif --target "$target")
 if [[ "$target" == *-linux-gnu ]]; then
+  # GNU ld on arm64 can turn an absolute-zero GOT entry into a relocation
+  # to the NIF's load address. Pin the Rust toolchain's LLD for this link.
+  lld_dir="$(rustc --print sysroot)/lib/rustlib/$target/bin/gcc-ld"
+  if [[ ! -x "$lld_dir/ld.lld" ]]; then
+    echo "Missing Rust toolchain linker: $lld_dir/ld.lld" >&2
+    exit 1
+  fi
   # These weak references select optional allocator overrides in AWS-LC.
   # Resolve them to null locally so AWS-LC uses its own allocator path.
   build+=(--
+    "-Clink-arg=-B$lld_dir/"
+    "-Clink-arg=-fuse-ld=lld"
     "-Clink-arg=-Wl,--defsym=OPENSSL_memory_alloc=0"
     "-Clink-arg=-Wl,--defsym=OPENSSL_memory_realloc=0"
     "-Clink-arg=-Wl,--defsym=OPENSSL_memory_free=0"

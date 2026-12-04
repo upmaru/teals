@@ -227,19 +227,25 @@ aws-lc-sys looks for a system AWS-LC (through `OPENSSL_DIR`,
 `OPENSSL_LIB_DIR`/`OPENSSL_INCLUDE_DIR` or pkg-config) before building its
 own, and uses CMake when the `cc` builder cannot be used. `release.sh`
 exports `AWS_LC_SYS_USE_SYSTEM=0`, `AWS_LC_SYS_CMAKE_BUILDER=0` and
-`AWS_LC_SYS_STATIC=1`. A
-release artifact then always contains the AWS-LC from `Cargo.lock`, and a
-runner change that would need CMake fails the build instead of changing
-how it is made. Consumers' source builds keep aws-lc-sys's defaults. A
+`AWS_LC_SYS_STATIC=1`. A release artifact contains the AWS-LC from
+`Cargo.lock`. The build fails if the runner needs CMake. Consumers' source
+builds keep aws-lc-sys's defaults. A
 host that links its own AWS-LC on purpose may do so.
 
 Both precompiled Linux artifacts must also pass a dynamic symbol check.
-`release.sh` resolves the four optional allocator hooks to null at the
-final NIF link, so AWS-LC uses its built-in allocation path.
+`release.sh` uses LLD bundled with the pinned Rust toolchain for the final
+NIF link and resolves the four optional allocator hooks to null, so AWS-LC
+uses its built-in allocation path.
 `release.sh` fails before upload if an unresolved `OPENSSL_memory_*`
 allocator hook appears, even as a weak import. If the bundled build cannot
 isolate the allocator within the project's native-code constraints, task
 3.6 returns the decision to the maintainer and blocks the release.
+
+In the [initial hosted arm64 artifact](https://github.com/upmaru/teals/actions/runs/47405395155/job/145296487718),
+GNU ld emitted relative relocations for the four null hook addresses. The
+loader filled them with the NIF's load address and the artifact crashed.
+The packaged NIF tests exercise the allocator after loading and catch
+this failure as well as the dynamic symbol checks at build time.
 
 Revisit the provider as a separate build choice if a deployment requires
 an artifact without AWS-LC, or if AWS-LC cannot pass the required release
