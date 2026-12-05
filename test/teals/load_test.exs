@@ -6,6 +6,7 @@ defmodule Teals.LoadTest do
   #
   # Excluded by default: `mise run load` runs them alone, sized by
   # TEALS_LOAD_CONNECTIONS (default 1000) and TEALS_LOAD_SECONDS (default 30).
+  # For classical comparisons set GODEBUG=tlsmlkem=0 and TEALS_LOAD_GROUP=X25519.
   # The measurements are printed; the assertions hold them to generous bounds,
   # and long schedules to none on hosts of four cores or more.
   use ExUnit.Case, async: false
@@ -30,6 +31,7 @@ defmodule Teals.LoadTest do
 
   defp connections, do: env_integer("TEALS_LOAD_CONNECTIONS", 1000)
   defp seconds, do: env_integer("TEALS_LOAD_SECONDS", 30)
+  defp expected_group, do: System.get_env("TEALS_LOAD_GROUP", "X25519MLKEM768")
 
   defp env_integer(name, default) do
     case System.get_env(name) do
@@ -345,7 +347,7 @@ defmodule Teals.LoadTest do
 
     native = fn to -> if before.native, do: ", native #{kib(per(before, to, :native, n))}" end
 
-    report("#{n} connections (P-384 identity), per connection:", [
+    report("#{n} connections (P-384 identity, #{expected_group()}), per connection:", [
       "idle: RSS #{kib(per(before, idle, :rss, n))}, BEAM #{kib(per(before, idle, :beam, n))}" <>
         "#{native.(idle)}",
       "after 64 KiB each way: RSS #{kib(per(before, busy, :rss, n))}, " <>
@@ -358,6 +360,7 @@ defmodule Teals.LoadTest do
     ])
 
     assert result["completed"] == n, inspect(result)
+    assert result["groups"] == %{expected_group() => n}
     assert server_failures() == []
 
     # Each connection is its handler, the connection process and its writer,
@@ -394,7 +397,7 @@ defmodule Teals.LoadTest do
       done = snapshot()
       slow = long_schedules()
 
-      report("#{n} handshakes, #{@name} identity, 64 at a time:", [
+      report("#{n} handshakes, #{@name} identity, #{expected_group()}, 64 at a time:", [
         "#{round(n / result["seconds"])} connections/s",
         "client handshake time: median #{ms(result["handshake_p50_us"])}, " <>
           "99th percentile #{ms(result["handshake_p99_us"])}, max #{ms(result["handshake_max_us"])}",
@@ -402,6 +405,7 @@ defmodule Teals.LoadTest do
       ])
 
       assert result["completed"] == n, inspect(result)
+      assert result["groups"] == %{expected_group() => n}
       assert server_failures() == []
       assert count(server, @handshakes) == n
       assert done.processes == before.processes
@@ -450,6 +454,8 @@ defmodule Teals.LoadTest do
 
     assert warm_up["failed"] == 0, inspect(warm_up)
     assert result["failed"] == 0, inspect(result)
+    assert warm_up["groups"] == %{expected_group() => warm_up["completed"]}
+    assert result["groups"] == %{expected_group() => result["completed"]}
     assert result["completed"] > 0
     assert server_failures() == []
     assert count(server, @handshakes) == total

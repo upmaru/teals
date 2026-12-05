@@ -93,6 +93,13 @@ defmodule Teals.ConfigTest do
   end
 
   describe "options" do
+    test "key exchange groups are fixed" do
+      for option <- [:key_exchange, :groups] do
+        assert Teals.config(opts("ec-p256", [{option, [:x25519]}])) ==
+                 {:error, {:unknown_option, option}}
+      end
+    end
+
     test "ALPN protocols are kept in order" do
       assert {:ok, config} = Teals.config(opts("ec-p384", alpn: ["h2", "http/1.1"]))
       assert Teals.Config.alpn(config) == ["h2", "http/1.1"]

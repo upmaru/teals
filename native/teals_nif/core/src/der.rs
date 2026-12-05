@@ -86,7 +86,7 @@ pub enum KeyKind {
 }
 
 impl KeyKind {
-    /// Whether rustls with `ring` can sign with this key as a server.
+    /// Whether this key is in teals's supported server identity key table.
     pub fn server_supported(&self) -> bool {
         match self {
             KeyKind::EcdsaP256 | KeyKind::EcdsaP384 | KeyKind::Ed25519 => true,

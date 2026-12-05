@@ -14,6 +14,13 @@ cd "$(dirname "$0")/.."
 toolchain="${TEALS_NIGHTLY:-nightly-2026-11-28}"
 seconds="${FUZZ_SECONDS:-60}"
 
+mkdir -p fuzz/corpus/handshake
+seed="$(mktemp fuzz/corpus/handshake/.hybrid.XXXXXX)"
+trap 'rm -f "$seed"' EXIT
+cargo "+$toolchain" run --locked --quiet --manifest-path fuzz/Cargo.toml \
+  --example hybrid_client_hello > "$seed"
+mv "$seed" fuzz/corpus/handshake/teals-hybrid-client-hello
+
 for target in der handshake session; do
   echo "== $target for ${seconds}s"
   # -O: no global debug assertions; Cargo.toml turns them on for our crates.

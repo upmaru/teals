@@ -102,6 +102,7 @@ func (s *stream) add(b []byte) {
 }
 
 type result struct {
+	CurveID     string `json:"curve_id"`
 	Sent        int64  `json:"sent"`
 	SentSHA     string `json:"sent_sha256"`
 	Received    int64  `json:"received"`
@@ -189,6 +190,7 @@ func main() {
 	}
 
 	out, _ := json.Marshal(result{
+		CurveID:     c.tls.ConnectionState().CurveID.String(),
 		Sent:        c.sent.n,
 		SentSHA:     hex.EncodeToString(c.sent.h.Sum(nil)),
 		Received:    c.recv.n,

@@ -31,7 +31,7 @@ defmodule Teals.GoClientTest do
 
   # Starts a case of the Go client; proceed/1 writes a line to its stdin, and
   # await/1 returns its summary.
-  defp go(ctx, name, args) do
+  defp go(ctx, name, args, env \\ []) do
     args =
       ["-addr", "127.0.0.1:#{ctx.port}", "-ca", Path.join(@identity, "cert.pem"), "-case", name] ++
         Enum.map(args, &to_string/1)
@@ -42,6 +42,7 @@ defmodule Teals.GoClientTest do
           :binary,
           :exit_status,
           :stderr_to_stdout,
+          env: env,
           args: args
         ])
 
@@ -124,6 +125,22 @@ defmodule Teals.GoClientTest do
 
   defp sent(result), do: {result["sent"], result["sent_sha256"]}
   defp received(result), do: {result["received"], result["received_sha256"]}
+
+  for {setting, group} <- [{false, "X25519MLKEM768"}, {~c"tlsmlkem=0", "X25519"}] do
+    test "negotiates #{group} and replies after the client's close_notify", ctx do
+      client = go(ctx, "reply", [], [{~c"GODEBUG", unquote(setting)}])
+      socket = accept(ctx)
+
+      assert {_, :read_closed} = recv_to_end(socket)
+      reply = send_random(socket, 16)
+      assert Teals.shutdown(socket, :write) == :ok
+
+      result = await(client)
+      assert result["curve_id"] == unquote(group)
+      assert result["end"] == "close_notify+fin"
+      assert received(result) == reply
+    end
+  end
 
   describe "reply after the peer's close_notify" do
     test "the half-closed client reads all of an 8 MiB reply", ctx do

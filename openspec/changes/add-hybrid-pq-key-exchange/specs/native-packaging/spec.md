@@ -7,6 +7,9 @@ lockfile, linked statically, and SHALL NOT link a crypto library installed
 on the build machine or the host. Building a release artifact for a
 supported target SHALL need a C compiler and the pinned Rust toolchain, and
 no other build tool. The artifact SHALL export no crypto library symbols.
+Both Linux release builds SHALL fail if the artifact has an unresolved
+dynamic import for any AWS-LC `OPENSSL_memory_*` allocator hook, including weak
+imports.
 
 #### Scenario: System crypto library on the build machine
 
@@ -26,19 +29,28 @@ no other build tool. The artifact SHALL export no crypto library symbols.
 - **THEN** the build reports the newest glibc symbol version it needs, and
   that version is the one the documentation states
 
+#### Scenario: Linux artifact imports an allocator hook
+
+- **WHEN** the dynamic symbol table of either Linux artifact contains an
+  undefined `OPENSSL_memory_*` allocator hook
+- **THEN** the release build fails before the artifact is uploaded
+
 ### Requirement: The crypto library's native code is checked
 
 The crypto library's C code SHALL be compiled with AddressSanitizer in the
-sanitizer run, and the run SHALL fail if it was not instrumented. Fuzzing
-SHALL exercise handshakes that negotiate the hybrid group as well as
-classical ones. Dependency checks SHALL cover the crypto library's
-crates for licences and advisories.
+sanitizer run. Before either test suite starts, the run SHALL verify
+instrumentation in the AWS-LC archive linked into the Rust test executable and
+in the archive linked into the NIF used by the Elixir suite. Fuzzing SHALL
+exercise handshakes that negotiate the hybrid group as well as classical ones.
+Dependency checks SHALL cover the crypto library's crates for licences and
+advisories.
 
 #### Scenario: Uninstrumented crypto library
 
-- **WHEN** the sanitizer run links a crypto library built without
-  AddressSanitizer
-- **THEN** the run fails before running tests
+- **WHEN** the sanitizer run cannot identify either linked AWS-LC archive,
+  the linked archive is missing, or it has no AddressSanitizer instrumentation
+- **THEN** the run fails before either suite runs, even if another build's
+  instrumented archive is present
 
 #### Scenario: Hybrid handshake under fuzzing
 
