@@ -183,9 +183,15 @@ For mutual TLS on Cowboy, include the client CA options in the same
 `Teals.config/1` call as `alpn: ["http/1.1"]`.
 
 To serve a Plug app through the same listener, add
-`{:plug_cowboy, "~> 2.7"}` to your dependencies and use a Cowboy route
-such as `{"/", Plug.Cowboy.Handler, {MyPlug, []}}`. The Ranch transport
-and stream handler stay in the listener options.
+`{:plug_cowboy, "~> 2.7"}` to your dependencies and initialize the Plug's
+options when building the Cowboy route. Keep the Ranch transport and
+stream handler in the listener options.
+
+```elixir
+dispatch = :cowboy_router.compile([
+  {:_, [{"/", Plug.Cowboy.Handler, {MyPlug, MyPlug.init([])}}]}
+])
+```
 
 ### Verify hybrid negotiation
 
@@ -203,6 +209,20 @@ The output should show TLS 1.3, successful certificate verification, and
 before connecting again. To check classical compatibility, repeat with
 `-groups X25519`. To check the Cowboy route, run
 `curl --http1.1 --cacert server.pem https://localhost:8443/`.
+
+For a listener that requires mutual TLS, use a client certificate issued by
+the CA configured in `cacertfile` and its matching private key. Supply both
+files to OpenSSL and to curl when checking the Cowboy route.
+
+```sh
+openssl s_client -connect 127.0.0.1:8443 -servername localhost \
+  -verify_hostname localhost -verify_return_error -CAfile server.pem \
+  -cert client.pem -key client-key.pem \
+  -tls1_3 -groups X25519MLKEM768 -brief </dev/null
+
+curl --http1.1 --cacert server.pem --cert client.pem --key client-key.pem \
+  https://localhost:8443/
+```
 
 ## Performance
 
