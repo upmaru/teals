@@ -20,10 +20,10 @@ unsound = "all"
 ignore = []
 
 [licenses]
-# Design decision 12: teals is Apache-2.0; rustls is Apache-2.0, ISC or MIT,
-# ring Apache-2.0 and ISC, Rustler Apache-2.0 or MIT, and the small
-# dependencies MIT, Apache-2.0, ISC, BSD-3-Clause (subtle) or Unicode-3.0
-# (unicode-ident).
+# teals is Apache-2.0, rustls is Apache-2.0, ISC or MIT, and Rustler is
+# Apache-2.0 or MIT. aws-lc-rs is ISC AND (Apache-2.0 OR ISC). aws-lc-sys
+# uses ISC, Apache-2.0, MIT and BSD-3-Clause, with MIT-0 as an alternative.
+# The other dependencies fit the same list, plus Unicode-3.0 (unicode-ident).
 allow = ["Apache-2.0", "MIT", "ISC", "BSD-3-Clause", "Unicode-3.0"]
 confidence-threshold = 0.93
 exceptions = [

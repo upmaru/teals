@@ -11,7 +11,11 @@ rely on half-close, such as the Docker CLI's attached streams and file
 transfer tunnels. teals keeps the write side open, and fits under Cowboy as a
 Ranch transport.
 
-Only TLS 1.3 is offered. The design, requirements and tasks are in
+TLS 1.3 key exchange follows the client's preference among
+`X25519MLKEM768`, X25519, P-256 and P-384. The hybrid group combines X25519
+with ML-KEM-768. Certificate authentication uses the existing key types.
+
+The design, requirements and tasks are in
 [`openspec/changes/add-half-close-tls-server`](https://github.com/upmaru/teals/tree/main/openspec/changes/add-half-close-tls-server).
 
 ## Installation
@@ -30,8 +34,13 @@ The NIF comes precompiled for `aarch64-apple-darwin`,
 `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (glibc 2.34 or
 later), downloaded from this repository's GitHub release and checked against
 the checksums in the Hex package. On other targets, or with `TEALS_BUILD=1`,
-it builds from source, which needs Rust 1.91 or later and the optional
-`{:rustler, "~> 0.38"}` dependency.
+it builds from source, which needs Rust 1.91 or later, a C compiler, and the
+optional `{:rustler, "~> 0.38"}` dependency. Targets without pre-generated
+AWS-LC bindings also need CMake and libclang.
+
+The precompiled NIFs include AWS-LC. The compressed artifacts are about
+1.37 MB for macOS arm64, 1.51 MB for Linux x86_64, and 1.37 MB for Linux
+arm64, an increase of about 0.6 MB per target over the `ring` builds.
 
 ## Usage
 

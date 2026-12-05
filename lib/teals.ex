@@ -124,6 +124,10 @@ defmodule Teals do
   Validates a server configuration and builds it once, for use by every
   connection.
 
+  Every configuration offers TLS 1.3 key exchange with `X25519MLKEM768`,
+  X25519, P-256 and P-384. The first group in the client's preference list
+  that the server supports is used.
+
   Returns `{:ok, config}`, or `{:error, reason}` without a configuration. An
   error never contains key material.
 

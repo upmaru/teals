@@ -61,7 +61,8 @@ only that connection, and leave the VM and other connections running.
 The input path (handshake and record processing, including data after
 `close_notify`) SHALL be fuzzed with `cargo-fuzz` in CI for a bounded time on
 every change and for longer before a release. The NIF test suite SHALL also run
-under AddressSanitizer, which covers `ring`'s C code as well as Rust.
+under AddressSanitizer with instrumentation of Rust and the TLS provider's
+C code, when present.
 
 #### Scenario: Corrupted records
 

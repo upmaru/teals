@@ -4,7 +4,8 @@
 
 The server SHALL support the TLS 1.3 key exchange groups `X25519MLKEM768`,
 X25519, secp256r1 and secp384r1, and no others. `X25519MLKEM768` SHALL
-combine X25519 with ML-KEM-768 as TLS codepoint 0x11EC defines it.
+use the combination defined in [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html)
+for TLS codepoint 0x11EC.
 
 #### Scenario: Client that prefers the hybrid
 
@@ -18,12 +19,12 @@ combine X25519 with ML-KEM-768 as TLS codepoint 0x11EC defines it.
 - **WHEN** a client offers `X25519MLKEM768` as its only group
 - **THEN** the handshake completes with `X25519MLKEM768`
 
-#### Scenario: Corrupted hybrid key share
+#### Scenario: Corrupted key share for the selected hybrid group
 
-- **WHEN** a client's `X25519MLKEM768` key share has the wrong length or an
-  invalid ML-KEM encapsulation key
-- **THEN** the handshake fails with a TLS alert and an error, and nothing
-  panics
+- **WHEN** the server selects `X25519MLKEM768` and the client's key share
+  for that group has the wrong length or an invalid ML-KEM encapsulation key
+- **THEN** the handshake fails with an `illegal_parameter` alert and an
+  error, and nothing panics
 
 ### Requirement: The client's preference chooses the group
 
@@ -37,6 +38,12 @@ the hybrid was offered.
 
 - **WHEN** a client lists X25519 before `X25519MLKEM768`, as OTP 27 and
   OTP 28 `ssl` do by default, and sends an X25519 key share
+- **THEN** the handshake completes with X25519, without a HelloRetryRequest
+
+#### Scenario: Invalid share for an unselected hybrid group
+
+- **WHEN** a client lists X25519 first and sends a well-formed ClientHello
+  with a valid X25519 share and an invalid `X25519MLKEM768` share
 - **THEN** the handshake completes with X25519, without a HelloRetryRequest
 
 #### Scenario: Classical-only client

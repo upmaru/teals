@@ -224,10 +224,17 @@ mod tests {
     use super::*;
     use crate::config::{Verify, build};
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::crypto::{CryptoProvider, verify_tls13_signature};
+    use rustls::client::{ClientSessionMemoryCache, ClientSessionStore, Resumption};
+    use rustls::crypto::aws_lc_rs::{self, kx_group};
+    use rustls::crypto::{
+        ActiveKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup, verify_tls13_signature,
+    };
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-    use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
+    use rustls::{
+        AlertDescription, ClientConfig, ClientConnection, DigitallySignedStruct, HandshakeKind,
+        NamedGroup, SignatureScheme,
+    };
 
     macro_rules! fixture {
         ($path:literal) => {
@@ -290,7 +297,22 @@ mod tests {
     }
 
     fn client(with_cert: bool, alpn: &[&[u8]]) -> ClientConnection {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        new_client(client_config(
+            with_cert,
+            alpn,
+            &[kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        ))
+    }
+
+    fn client_config(
+        with_cert: bool,
+        alpn: &[&[u8]],
+        groups: &[&'static dyn SupportedKxGroup],
+    ) -> ClientConfig {
+        let provider = Arc::new(CryptoProvider {
+            kx_groups: groups.to_vec(),
+            ..aws_lc_rs::default_provider()
+        });
         let builder = ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
@@ -306,6 +328,10 @@ mod tests {
             builder.with_no_client_auth()
         };
         config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        config
+    }
+
+    fn new_client(config: ClientConfig) -> ClientConnection {
         let name = ServerName::try_from("localhost").unwrap();
         let mut client = ClientConnection::new(Arc::new(config), name).unwrap();
         client.set_buffer_limit(None);
@@ -379,6 +405,195 @@ mod tests {
         let mut client = client(false, &[]);
         handshake(&mut client, &mut server);
         assert_eq!(server.alpn_protocol(), None);
+    }
+
+    #[test]
+    fn client_preference_picks_the_group_without_a_retry() {
+        let cases: &[&[&dyn SupportedKxGroup]] = &[
+            &[kx_group::X25519MLKEM768, kx_group::X25519],
+            &[kx_group::X25519, kx_group::X25519MLKEM768],
+            &[kx_group::X25519MLKEM768],
+            &[kx_group::X25519],
+            &[kx_group::SECP256R1],
+            &[kx_group::SECP384R1],
+        ];
+        for groups in cases {
+            let mut client = new_client(client_config(false, &[], groups));
+            let mut server = server(Verify::None, None, &[]);
+            handshake(&mut client, &mut server);
+            assert_key_exchange(&server, groups[0].name(), HandshakeKind::Full);
+        }
+    }
+
+    #[test]
+    fn hybrid_half_close_allows_the_server_to_reply() {
+        let mut client = new_client(client_config(false, &[], &[kx_group::X25519MLKEM768]));
+        let mut server = server(Verify::None, None, &[]);
+        handshake(&mut client, &mut server);
+        client.writer().write_all(b"ping").unwrap();
+        client.send_close_notify();
+        let fed = server.feed(&outgoing(&mut client)).unwrap();
+        assert_eq!(fed.plaintext, b"ping");
+        assert_eq!(server.state(), ReadState::ReadClosed);
+        let reply = server.encrypt(b"pong").unwrap();
+        assert_eq!(incoming(&mut client, &reply), (b"pong".to_vec(), false));
+    }
+
+    #[test]
+    fn a_missing_preferred_hybrid_share_causes_one_retry() {
+        let mut config = client_config(false, &[], &[kx_group::X25519MLKEM768, kx_group::X25519]);
+        // Rustls keeps the supported_groups order and uses the hint to choose
+        // which key share to send on the first flight.
+        let store = Arc::new(ClientSessionMemoryCache::new(1));
+        store.set_kx_hint(
+            ServerName::try_from("localhost").unwrap(),
+            NamedGroup::X25519,
+        );
+        config.resumption = Resumption::store(store);
+        let mut client = new_client(config);
+        let mut server = server(Verify::None, None, &[]);
+        handshake(&mut client, &mut server);
+        assert_key_exchange(
+            &server,
+            NamedGroup::X25519MLKEM768,
+            HandshakeKind::FullWithHelloRetryRequest,
+        );
+    }
+
+    #[test]
+    fn no_common_group_fails_the_handshake() {
+        let mut client = new_client(client_config(false, &[], &[kx_group::SECP256R1MLKEM768]));
+        let mut server = server(Verify::None, None, &[]);
+        assert_handshake_failure(&mut client, &mut server, AlertDescription::HandshakeFailure);
+    }
+
+    fn assert_key_exchange(server: &Session, expected: NamedGroup, kind: HandshakeKind) {
+        assert_eq!(
+            server
+                .tls
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(expected)
+        );
+        assert_eq!(server.tls.handshake_kind(), Some(kind));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum InvalidHybridShare {
+        Truncated,
+        Oversized,
+        InvalidKey,
+        Unselected,
+    }
+
+    // Rustls serializes these test shares into its own transcript, so it can
+    // complete the X25519 handshake when the invalid share goes unused.
+    impl SupportedKxGroup for InvalidHybridShare {
+        fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+            let hybrid = kx_group::X25519MLKEM768.start()?;
+            let mut invalid_share = hybrid.pub_key().to_vec();
+            match self {
+                Self::Truncated => {
+                    invalid_share.pop();
+                }
+                Self::Oversized => invalid_share.push(0),
+                Self::InvalidKey | Self::Unselected => {
+                    // Corrupt the ML-KEM-768 key and preserve the X25519 share.
+                    invalid_share[..1184].fill(0xff);
+                }
+            }
+            let primary = match self {
+                Self::Unselected => kx_group::X25519.start()?,
+                _ => hybrid,
+            };
+            Ok(Box::new(ClientKeyShare {
+                primary,
+                invalid_share,
+                case: *self,
+            }))
+        }
+
+        fn name(&self) -> NamedGroup {
+            match self {
+                Self::Unselected => NamedGroup::X25519,
+                _ => NamedGroup::X25519MLKEM768,
+            }
+        }
+    }
+
+    struct ClientKeyShare {
+        primary: Box<dyn ActiveKeyExchange>,
+        invalid_share: Vec<u8>,
+        case: InvalidHybridShare,
+    }
+
+    impl ActiveKeyExchange for ClientKeyShare {
+        fn complete(self: Box<Self>, peer_key: &[u8]) -> Result<SharedSecret, rustls::Error> {
+            self.primary.complete(peer_key)
+        }
+
+        fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
+            match self.case {
+                InvalidHybridShare::Unselected => {
+                    Some((NamedGroup::X25519MLKEM768, &self.invalid_share))
+                }
+                _ => None,
+            }
+        }
+
+        fn pub_key(&self) -> &[u8] {
+            match self.case {
+                InvalidHybridShare::Unselected => self.primary.pub_key(),
+                _ => &self.invalid_share,
+            }
+        }
+
+        fn group(&self) -> NamedGroup {
+            self.primary.group()
+        }
+    }
+
+    #[test]
+    fn malformed_selected_hybrid_share_fails_with_illegal_parameter() {
+        let groups: &[&'static dyn SupportedKxGroup] = &[
+            &InvalidHybridShare::Truncated,
+            &InvalidHybridShare::Oversized,
+            &InvalidHybridShare::InvalidKey,
+        ];
+        for group in groups {
+            let mut client = new_client(client_config(false, &[], &[*group]));
+            let mut server = server(Verify::None, None, &[]);
+            assert_handshake_failure(&mut client, &mut server, AlertDescription::IllegalParameter);
+        }
+    }
+
+    #[test]
+    fn an_invalid_unselected_share_does_not_prevent_x25519() {
+        let mut client = new_client(client_config(
+            false,
+            &[],
+            &[&InvalidHybridShare::Unselected, kx_group::X25519MLKEM768],
+        ));
+        let mut server = server(Verify::None, None, &[]);
+        handshake(&mut client, &mut server);
+        assert_key_exchange(&server, NamedGroup::X25519, HandshakeKind::Full);
+    }
+
+    fn assert_handshake_failure(
+        client: &mut ClientConnection,
+        server: &mut Session,
+        alert: AlertDescription,
+    ) {
+        let failed = server.feed(&outgoing(client)).unwrap_err();
+        assert!(matches!(failed.reason, Reason::Tls(_)), "{failed:?}");
+        client.read_tls(&mut failed.ciphertext.as_slice()).unwrap();
+        assert_eq!(
+            client.process_new_packets().unwrap_err(),
+            rustls::Error::AlertReceived(alert)
+        );
+        assert_eq!(server.feed(b"x").unwrap_err().reason, Reason::Closed);
+        assert_eq!(server.encrypt(b"x"), Err(EncryptError::Closed));
+        assert!(server.close_write().is_empty());
     }
 
     #[test]
@@ -473,7 +688,7 @@ mod tests {
     /// The CA names and signature schemes the server asks a client for, if
     /// it asks.
     fn certificate_request(verify: Verify, cacerts: Option<&[u8]>) -> Option<Asked> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let request = Arc::new(CertificateRequest::default());
         let config = ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])

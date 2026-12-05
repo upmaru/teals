@@ -80,8 +80,9 @@ fn mutate(mut bytes: Vec<u8>, mutation: &Mutation) -> Vec<u8> {
     bytes
 }
 
-fuzz_target!(|steps: Vec<Step>| {
-    let mut client = client();
+fuzz_target!(|input: (bool, Vec<Step>)| {
+    let (prefer_hybrid, steps) = input;
+    let mut client = client(prefer_hybrid);
     let mut driver = Driver::new(server());
     let mut written = Vec::new();
     let mut client_closed = false;

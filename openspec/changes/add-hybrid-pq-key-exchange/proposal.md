@@ -35,12 +35,13 @@ authentication.
   to its own change.
 - No new `Teals.config/1` option. The group set is fixed and documented.
 - Build and checks: release builds link the bundled AWS-LC statically and
-  never a system copy. ASan covers AWS-LC's C code in place of ring's. The
-  fuzz workspace drives the hybrid handshake. cargo-deny covers the new
-  crates.
-- Gates first: if the release targets, ASan, fuzzing or cargo-deny do not
-  pass with the new provider, the result is recorded and the change returns
-  to the maintainer before anything else is built.
+  reject Linux artifacts with unresolved AWS-LC allocator hooks. The ASan
+  run verifies the AWS-LC archive linked into each test build before either
+  suite starts. The fuzz workspace drives the hybrid handshake. cargo-deny
+  covers the new crates.
+- The initial provider gates precede implementation. The final build must
+  pass the release, ASan, fuzzing and cargo-deny checks, including allocator
+  isolation on both Linux targets, before it ships.
 
 Not in this change: post-quantum signatures or certificates (ML-DSA),
 `SecP256r1MLKEM768`, `SecP384r1MLKEM1024` or pure ML-KEM groups, a FIPS
@@ -57,11 +58,10 @@ that reports the negotiated group.
 ### Modified Capabilities
 
 - `native-packaging`: the crypto library's native code is built into the
-  artifact and checked like ours. `native-packaging` is introduced by
-  `add-half-close-tls-server`, which is not archived yet, so this delta adds
-  requirements and does not modify them. Its requirement "Native input is
-  fuzzed and sanitized" names `ring`'s C code. Task 5.2 rewords it once
-  both changes are archived.
+  artifact and checked like ours. This delta adds release and verification
+  requirements. The existing "Native input is fuzzed and sanitized"
+  requirement in the active `add-half-close-tls-server` change refers to the
+  TLS provider's C code so it applies across the provider switch.
 
 `tls-server` keeps its requirements: the key table and client certificate
 modes do not change.
