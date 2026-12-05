@@ -287,10 +287,11 @@ instrumentation covers C and Rust. Assembly is outside its coverage.
 
 The fuzz workspace follows `teals_core`'s provider. Its client
 (`core/fuzz/src/lib.rs`) takes the group it prefers from the input, either
-`X25519MLKEM768` or X25519, so `session` runs negotiate both. Random bytes almost never form a valid
-1,216-byte hybrid share, so `run.sh` gives the `handshake` target a seed: a
-ClientHello offering the hybrid, written by the fuzz client before the run.
-It is generated each time, not committed.
+`X25519MLKEM768` or X25519. `mise run check` runs the library test that
+verifies both preferences negotiate their group. Random bytes almost never
+form a valid 1,216-byte hybrid share. Before each fuzz run, `run.sh`
+generates a seed with the handshake target's chunk-size byte followed by a
+ClientHello offering the hybrid. The generated seed is ignored by Git.
 
 ### 8. Interoperability evidence through teals
 

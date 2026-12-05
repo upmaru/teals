@@ -61,9 +61,9 @@ run = [
   "cargo clippy --manifest-path native/teals_nif/Cargo.toml --locked --workspace --all-targets --all-features -- -D warnings",
   # The fuzz targets type-check on stable; running them needs nightly (mise run fuzz).
   "cargo clippy --manifest-path native/teals_nif/core/fuzz/Cargo.toml --locked --all-targets -- -D warnings",
-  # Only teals_core has Rust tests: a test binary of the NIF crate cannot link
-  # without the BEAM on Linux.
+  # Run the core and fuzz library tests without linking the NIF or the BEAM.
   "cargo test --manifest-path native/teals_nif/Cargo.toml --locked -p teals_core",
+  "cargo test --manifest-path native/teals_nif/core/fuzz/Cargo.toml --locked --lib",
   "mix compile --warnings-as-errors",
   "mix credo --strict",
   "MIX_ENV=test mix do compile --warnings-as-errors + test --warnings-as-errors",
