@@ -11,52 +11,198 @@ rely on half-close, such as the Docker CLI's attached streams and file
 transfer tunnels. teals keeps the write side open, and fits under Cowboy as a
 Ranch transport.
 
-TLS 1.3 key exchange follows the client's preference among
-`X25519MLKEM768`, X25519, P-256 and P-384. The hybrid group combines X25519
-with ML-KEM-768. Certificate authentication uses the existing key types.
+Teals supports [hybrid post-quantum key exchange](#hybrid-tls-configuration)
+in TLS 1.3.
 
 The design, requirements and tasks are in
 [`openspec/changes/add-half-close-tls-server`](https://github.com/upmaru/teals/tree/main/openspec/changes/add-half-close-tls-server).
 
 ## Installation
 
+The examples use the hybrid TLS implementation merged into `develop`. The
+published Hex release `0.1.0` uses classical key exchange. To try hybrid TLS
+now, pin the source revision in your application's `mix.exs`:
+
 ```elixir
-def deps do
+defp deps do
   [
-    {:teals, "~> 0.1"},
-    # For Teals.Ranch and Teals.Cowboy.StreamHandler:
+    {:teals, github: "upmaru/teals", ref: "b53efe242463b7281d085f1ddb63c9a7c25fa20a"},
+    {:rustler, "~> 0.38", runtime: false},
+    # Cowboy brings in Ranch.
     {:cowboy, "~> 2.12"}
   ]
 end
 ```
 
-The NIF comes precompiled for `aarch64-apple-darwin`,
+For a custom Ranch protocol without Cowboy, use `{:ranch, "~> 2.2"}`. A
+plain TCP server needs only `teals` and the source-build dependency
+`rustler`. Run `mix deps.get` and `TEALS_BUILD=1 iex -S mix` from your
+application directory. Building from source needs Rust 1.91 or later and a
+C compiler. Teals requires Elixir 1.19 or later. Targets without
+pre-generated AWS-LC bindings also need CMake and libclang.
+
+Hex packages use precompiled NIFs on `aarch64-apple-darwin`,
 `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (glibc 2.34 or
-later), downloaded from this repository's GitHub release and checked against
-the checksums in the Hex package. On other targets, or with `TEALS_BUILD=1`,
-it builds from source, which needs Rust 1.91 or later, a C compiler, and the
-optional `{:rustler, "~> 0.38"}` dependency. Targets without pre-generated
-AWS-LC bindings also need CMake and libclang.
+later). Teals downloads the NIF from GitHub Releases and checks it against
+the checksum in the Hex package. Other targets build from source.
 
-The precompiled NIFs include AWS-LC. The compressed artifacts are about
-1.37 MB for macOS arm64, 1.51 MB for Linux x86_64, and 1.37 MB for Linux
-arm64, an increase of about 0.6 MB per target over the `ring` builds.
+The hybrid-enabled precompiled NIFs include AWS-LC. Their compressed
+artifacts are about 1.37 MB for macOS arm64, 1.51 MB for Linux x86_64, and
+1.37 MB for Linux arm64, an increase of about 0.6 MB per target.
 
-## Usage
+## Hybrid TLS configuration
 
-```elixir
-{:ok, config} = Teals.config(certfile: "server.pem", keyfile: "key.pem")
+Hybrid post-quantum key exchange is available with every configuration.
+`X25519MLKEM768` combines X25519 and ML-KEM-768 for session key exchange.
+Teals selects the first group in the client's preference list that it
+supports. Clients that offer only X25519, P-256 or P-384 can still connect.
+The group list is fixed, and server authentication uses the usual PEM
+certificate and private key. [Hybrid TLS standard](https://www.rfc-editor.org/rfc/rfc10024.html)
 
-:ranch.start_listener(:api, Teals.Ranch,
-  %{socket_opts: [port: 8443, config: config]},
-  :cowboy_clear, %{
-    env: %{dispatch: dispatch},
-    stream_handlers: [Teals.Cowboy.StreamHandler, :cowboy_stream_h]
-  })
+For local testing, use OpenSSL 3.5 or later to generate a short-lived
+certificate for `localhost`.
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+  -noenc -days 1 -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost' \
+  -keyout server-key.pem -out server.pem
 ```
 
-`Teals` documents the socket API, half-close and active mode; `Teals.Ranch`
-and `Teals.Cowboy.StreamHandler` document the listener side.
+Build the configuration once at startup and pass it to the listener:
+
+```elixir
+{:ok, config} =
+  Teals.config(certfile: "server.pem", keyfile: "server-key.pem")
+```
+
+For mutual TLS, use a configuration that requires a certificate issued
+by a trusted client CA:
+
+```elixir
+{:ok, config} =
+  Teals.config(
+    certfile: "server.pem",
+    keyfile: "server-key.pem",
+    verify: :required,
+    cacertfile: "client-ca.pem"
+  )
+```
+
+Use `verify: :optional` to allow clients to connect without a certificate
+while still verifying any they present.
+
+### Plain TCP
+
+Run the configuration above, then accept one TCP connection and upgrade it
+to TLS in the process that owns the accepted socket:
+
+```elixir
+{:ok, listener} =
+  :gen_tcp.listen(8443, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+{:ok, tcp} = :gen_tcp.accept(listener)
+{:ok, socket} = Teals.handshake(tcp, config, 5_000)
+:ok = Teals.send(socket, "hello\n")
+:ok = Teals.close(socket)
+:ok = :gen_tcp.close(listener)
+```
+
+### Ranch
+
+Use `Teals.Ranch` as the transport and put `config` in `socket_opts`.
+Your protocol calls `:ranch.handshake/1` from its connection process and
+uses the transport callbacks on the returned socket:
+
+```elixir
+defmodule GreetingProtocol do
+  @behaviour :ranch_protocol
+
+  @impl true
+  def start_link(ref, transport, _opts) do
+    {:ok, :proc_lib.spawn_link(fn -> greet(ref, transport) end)}
+  end
+
+  defp greet(ref, transport) do
+    {:ok, socket} = :ranch.handshake(ref)
+    :ok = transport.send(socket, "hello\n")
+    transport.close(socket)
+  end
+end
+
+{:ok, _pid} =
+  :ranch.start_listener(
+    :greeting,
+    Teals.Ranch,
+    %{socket_opts: [ip: {127, 0, 0, 1}, port: 8443, config: config]},
+    GreetingProtocol,
+    %{}
+  )
+```
+
+Stop the example with `:ranch.stop_listener(:greeting)`. To put a
+listener in your application's supervision tree, use
+`:ranch.child_spec/5` with the same arguments.
+
+### Cowboy
+
+Start this listener on port 8443 after stopping any other example. Use
+`:cowboy_clear` as the Ranch protocol. `Teals.Ranch` terminates TLS and
+Cowboy serves HTTP/1.1.
+
+```elixir
+defmodule HelloHandler do
+  def init(req, state) do
+    req = :cowboy_req.reply(200, %{"content-type" => "text/plain"}, "hello\n", req)
+    {:ok, req, state}
+  end
+end
+
+{:ok, config} =
+  Teals.config(certfile: "server.pem", keyfile: "server-key.pem", alpn: ["http/1.1"])
+
+dispatch = :cowboy_router.compile([{:_, [{"/", HelloHandler, []}]}])
+
+{:ok, _pid} =
+  :ranch.start_listener(
+    :https,
+    Teals.Ranch,
+    %{socket_opts: [ip: {127, 0, 0, 1}, port: 8443, config: config]},
+    :cowboy_clear,
+    %{
+      env: %{dispatch: dispatch},
+      stream_handlers: [Teals.Cowboy.StreamHandler, :cowboy_stream_h]
+    }
+  )
+```
+
+Put `Teals.Cowboy.StreamHandler` first. It makes the accepted client
+certificate available to `:cowboy_req.cert/1` and
+`Plug.Conn.get_peer_data/1` and gives WebSocket upgrades full-close
+behavior. Ordinary TLS sockets keep half-close.
+
+For mutual TLS on Cowboy, include the client CA options in the same
+`Teals.config/1` call as `alpn: ["http/1.1"]`.
+
+To serve a Plug app through the same listener, add
+`{:plug_cowboy, "~> 2.7"}` to your dependencies and use a Cowboy route
+such as `{"/", Plug.Cowboy.Handler, {MyPlug, []}}`. The Ranch transport
+and stream handler stay in the listener options.
+
+### Verify hybrid negotiation
+
+With a listener running, connect from a second terminal using the same
+version of OpenSSL. [OpenSSL supported groups](https://docs.openssl.org/3.5/man3/SSL_CTX_set1_curves/)
+
+```sh
+openssl s_client -connect 127.0.0.1:8443 -servername localhost \
+  -verify_hostname localhost -verify_return_error -CAfile server.pem \
+  -tls1_3 -groups X25519MLKEM768 -brief </dev/null
+```
+
+The output should show TLS 1.3, successful certificate verification, and
+`X25519MLKEM768` as the negotiated group. Restart the one-shot TCP example
+before connecting again. To check classical compatibility, repeat with
+`-groups X25519`. To check the Cowboy route, run
+`curl --http1.1 --cacert server.pem https://localhost:8443/`.
 
 ## Performance
 
