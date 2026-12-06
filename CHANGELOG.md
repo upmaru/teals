@@ -2,6 +2,9 @@
 
 ## 0.2.0 (unreleased)
 
+- The optional `Teals.ThousandIsland` transport serves Bandit HTTPS with
+  HTTP/1.1, HTTP/2 and WebSockets, and exposes client certificates to Plug.
+
 - TLS 1.3 adds hybrid `X25519MLKEM768` key exchange alongside X25519,
   P-256 and P-384. Negotiation follows client preference and uses the
   existing certificate policy.

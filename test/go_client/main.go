@@ -131,7 +131,7 @@ func main() {
 	cut := flag.Int("cut", 0, "truncate: send one more record but its last cut bytes")
 	read := flag.Int64("read", 0, "abandon: bytes to read before closing")
 	fin := flag.Bool("fin", false, "reply: shut down the TCP write side after close_notify")
-	wait := flag.Bool("wait", false, "reply: read a line from stdin before sending, and another before reading")
+	wait := flag.Bool("wait", false, "wait before sending and again before reading (reply), or before writing the broken record (corrupt)")
 	trail := flag.String("trail", "", "reply: after close_notify, also send garbage or a copy of the last record")
 	corrupt := flag.String("corrupt", "", "corrupt: break the next record's tag, length or type")
 	batch := flag.Bool("batch", false, "corrupt: read a line from stdin, then send the bytes and the broken record in one TCP write")
@@ -139,11 +139,19 @@ func main() {
 	parallel := flag.Int("parallel", 1, "hold, churn: connections at a time")
 	duration := flag.Duration("duration", 0, "churn: stop starting connections after this long")
 	modes := flag.String("modes", "e", "churn: exchanges to cycle through (see fleet.go)")
-	path := flag.String("path", "/raw", "upgrade: the path to ask an upgrade of")
+	path := flag.String("path", "/raw", "upgrade or https: request path")
+	group := flag.String("group", "", "https: offer just this group (X25519MLKEM768 or X25519)")
 	websocket := flag.Bool("websocket", false, "upgrade: ask for a WebSocket instead of a raw stream")
 	readfirst := flag.Bool("readfirst", false, "upgrade: read the whole reply before sending data and close_notify")
 	early := flag.String("early", "", "upgrade: send data and close_notify before the 101 response, \"separate\" or \"together\" with the request (see upgrade.go)")
 	flag.Parse()
+
+	if *name == "https" {
+		if err := https(*addr, *ca, *path, *group); err != nil {
+			fail(err)
+		}
+		return
+	}
 
 	// Fleet cases run many connections and print their own summary.
 	if *name == "hold" || *name == "churn" {
@@ -179,9 +187,9 @@ func main() {
 	case "abandon":
 		err = c.abandon(*send, *read)
 	case "corrupt":
-		err = c.corrupt(*send, *corrupt, *batch)
-	case "upgrade":
-		err = c.upgrade(*path, *send, *early, *websocket, *readfirst)
+		err = c.corrupt(*send, *corrupt, *batch, *wait)
+	case "upgrade", "upgrade-abort":
+		err = c.upgrade(*path, *send, *early, *websocket, *readfirst, *name == "upgrade-abort")
 	default:
 		err = fmt.Errorf("unknown case %q", *name)
 	}
@@ -217,6 +225,14 @@ func loadRoots(ca string) (*x509.CertPool, error) {
 	return roots, nil
 }
 
+func tlsConfig(roots *x509.CertPool) *tls.Config {
+	return &tls.Config{
+		RootCAs:    roots,
+		ServerName: "localhost",
+		MinVersion: tls.VersionTLS13,
+	}
+}
+
 func dial(addr, ca string) (*client, error) {
 	roots, err := loadRoots(ca)
 	if err != nil {
@@ -239,11 +255,7 @@ func connect(addr string, roots *x509.CertPool, deadline time.Time) (*client, er
 	}
 
 	spy := &spyConn{Conn: tcp}
-	conn := tls.Client(spy, &tls.Config{
-		RootCAs:    roots,
-		ServerName: "localhost",
-		MinVersion: tls.VersionTLS13,
-	})
+	conn := tls.Client(spy, tlsConfig(roots))
 	if err := conn.Handshake(); err != nil {
 		tcp.Close()
 		return nil, err
@@ -473,7 +485,8 @@ func (c *client) trailing(kind string) ([]byte, error) {
 // length over the limit ("length") or an unknown content type ("type"); then
 // read until the server's alert. With batch, it starts when the test writes a
 // line to stdin, and the n bytes share the broken record's TCP write.
-func (c *client) corrupt(n int64, kind string, batch bool) error {
+// With wait, it waits for a line before writing the broken record.
+func (c *client) corrupt(n int64, kind string, batch, wait bool) error {
 	edits := map[string]func([]byte) []byte{
 		"tag":    func(b []byte) []byte { b[len(b)-1] ^= 1; return b },
 		"length": func(b []byte) []byte { b[3], b[4] = 0x48, 0x01; return b },
@@ -483,14 +496,20 @@ func (c *client) corrupt(n int64, kind string, batch bool) error {
 	if !ok {
 		return fmt.Errorf("unknown corruption %q", kind)
 	}
+	input := bufio.NewReader(os.Stdin)
 	if batch {
-		if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+		if _, err := input.ReadString('\n'); err != nil {
 			return err
 		}
 		c.spy.hold = true
 	}
 	if err := c.write(n); err != nil {
 		return err
+	}
+	if wait {
+		if _, err := input.ReadString('\n'); err != nil {
+			return err
+		}
 	}
 	c.spy.hold = true
 	if _, err := c.tls.Write(make([]byte, 1000)); err != nil {

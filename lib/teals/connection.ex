@@ -36,6 +36,8 @@ defmodule Teals.Connection do
     :conn,
     :writer,
     :socket,
+    :notifications,
+    :tags,
     :peercert,
     :alpn,
     # :new, then :handshaking, then :open
@@ -84,13 +86,15 @@ defmodule Teals.Connection do
 
   ## API, called through Teals
 
-  @spec start(pid(), Teals.Config.t()) :: GenServer.on_start()
-  def start(owner, config), do: GenServer.start(__MODULE__, {owner, config})
+  @spec start(pid(), Teals.Config.t(), :teals | :ssl) :: GenServer.on_start()
+  def start(owner, config, notifications),
+    do: GenServer.start(__MODULE__, {owner, config, notifications})
 
   def handshake(pid, tcp, timeout), do: call(pid, {:handshake, tcp, timeout})
   def recv(pid, length, timeout), do: call(pid, {:recv, length, timeout})
   def send_data(pid, data), do: call(pid, {:send, data})
   def setopts(pid, opts), do: call(pid, {:setopts, opts})
+  def getopts(pid, names), do: call(pid, {:getopts, names})
   def controlling_process(pid, owner), do: call(pid, {:controlling_process, owner})
   def release(pid, messages), do: call(pid, {:release, messages})
   def shutdown(pid, how), do: call(pid, {:shutdown, how})
@@ -108,10 +112,18 @@ defmodule Teals.Connection do
   ## Callbacks
 
   @impl true
-  def init({owner, config}) do
+  def init({owner, config, notifications}) do
     # The writer is linked; its exit arrives as a message.
     Process.flag(:trap_exit, true)
-    {:ok, %__MODULE__{owner: owner, monitor: Process.monitor(owner), config: config}}
+
+    {:ok,
+     %__MODULE__{
+       owner: owner,
+       monitor: Process.monitor(owner),
+       config: config,
+       notifications: notifications,
+       half_close: notifications == :teals
+     }}
   end
 
   @impl true
@@ -120,12 +132,15 @@ defmodule Teals.Connection do
 
     with :ok <- :inet.setopts(tcp, opts),
          {:ok, conn} <- Native.connection_new(state.config.handle) do
+      socket = %Socket{pid: self(), tcp: tcp, notifications: state.notifications}
+
       state = %{
         state
         | tcp: tcp,
           conn: conn,
           writer: Writer.start_link(tcp),
-          socket: %Socket{pid: self(), tcp: tcp},
+          socket: socket,
+          tags: Socket.message_tags(socket),
           phase: :handshaking,
           armed: true,
           handshake: {from, timer(timeout, :handshake_timeout)}
@@ -222,6 +237,19 @@ defmodule Teals.Connection do
     end
   end
 
+  def handle_call({:getopts, names}, _from, state) do
+    logical = [
+      active: state.active,
+      mode: :binary,
+      packet: 0,
+      buffer: state.message_size,
+      send_timeout: state.send_timeout,
+      send_timeout_close: state.send_timeout_close
+    ]
+
+    {:reply, getopts(names, logical, state.socket.tcp, []), state}
+  end
+
   # The owner hands the socket over in two calls. This one makes `owner` the
   # owner and holds its messages; the old owner then takes the socket's
   # messages from its mailbox and passes them back with :release, and this
@@ -295,6 +323,10 @@ defmodule Teals.Connection do
   end
 
   def handle_info(:handshake_timeout, %{phase: :handshaking} = state), do: fail(state, :timeout)
+
+  # A Bandit owner's pending mailbox messages precede a fatal alert.
+  def handle_info(:drained, %{notifications: :ssl, holding: {_, _}} = state),
+    do: {:noreply, state}
 
   # A failed connection's plaintext has all gone to the owner.
   def handle_info(:drained, %{failed: reason, buffer: <<>>} = state) when reason != nil do
@@ -512,7 +544,7 @@ defmodule Teals.Connection do
         data -> {data, <<>>}
       end
 
-    send(state.owner, {:teals, state.socket, data})
+    send(state.owner, {state.tags.data, state.socket, data})
     deliver(count(%{state | buffer: rest}))
   end
 
@@ -521,7 +553,8 @@ defmodule Teals.Connection do
   defp count(%{active: n} = state) when is_integer(n), do: %{state | active: n - 1}
   defp count(state), do: state
 
-  defp passive(state), do: notify(%{state | active: false}, {:teals_passive, state.socket})
+  defp passive(state),
+    do: notify(%{state | active: false}, {state.tags.passive, state.socket})
 
   # When nothing wants data, TCP is not read: a pending `active: :once` read
   # would hold back the peer and make a later polling recv fail with :einval.
@@ -537,9 +570,9 @@ defmodule Teals.Connection do
     state = %{state | active: false}
 
     case read_error(state) do
-      :read_closed -> notify(state, {:teals_read_closed, state.socket})
-      :closed -> notify(%{state | reported: true}, {:teals_closed, state.socket})
-      reason -> notify(%{state | reported: true}, {:teals_error, state.socket, reason})
+      :read_closed -> notify(state, {state.tags.read_closed, state.socket})
+      :closed -> notify(%{state | reported: true}, {state.tags.closed, state.socket})
+      reason -> notify(%{state | reported: true}, {state.tags.error, state.socket, reason})
     end
   end
 
@@ -701,6 +734,20 @@ defmodule Teals.Connection do
     reply_sends(%{state | handshake: nil, recv: nil}, reply)
   end
 
+  defp getopts([], _logical, _tcp, acc), do: {:ok, Enum.reverse(acc)}
+
+  defp getopts([name | names], logical, tcp, acc) do
+    case List.keyfind(logical, name, 0) do
+      {^name, _} = option ->
+        getopts(names, logical, tcp, [option | acc])
+
+      nil ->
+        with {:ok, options} <- :inet.getopts(tcp, [name]) do
+          getopts(names, logical, tcp, Enum.reverse(options, acc))
+        end
+    end
+  end
+
   defp setopt({:active, active}, {:ok, state}) when is_boolean(active) or active == :once,
     do: {:cont, {:ok, %{state | active: active}}}
 
@@ -753,16 +800,22 @@ defmodule Teals.Connection do
         fail(state, reason)
 
       state ->
-        state = reply_sends(state, {:error, reason})
-        state = close_socket(flush(state, now() + state.config.close_timeout))
-        {:noreply, %{state | failed: reason, write: {:error, reason}, queued: 0, armed: false}}
+        {:noreply, fail_after_delivery(state, reason)}
     end
   end
 
   defp fail_read(state, reason), do: fail(state, reason)
 
+  defp fail_after_delivery(state, reason) do
+    state = reply_waiting(state, {:error, reason})
+    state = close_socket(flush(state, now() + state.config.close_timeout))
+    %{state | failed: reason, write: {:error, reason}, queued: 0, armed: false}
+  end
+
   # Ends a failed connection once its plaintext has all gone; the message
   # lets the reply that took the last of it go first.
+  defp drained(%{notifications: :ssl, holding: {_, _}} = state), do: state
+
   defp drained(%{failed: reason, buffer: <<>>} = state) when reason != nil do
     send(self(), :drained)
     state
@@ -773,6 +826,10 @@ defmodule Teals.Connection do
   # A failure ends the connection: the owner is told, whoever waits gets the
   # reason, the writer has until close_timeout to send what is queued (such as
   # the alert), and the socket closes.
+
+  defp fail(%{notifications: :ssl, holding: {_, _}} = state, reason) do
+    {:noreply, fail_after_delivery(%{state | read: {:error, reason}}, reason)}
+  end
 
   defp fail(state, reason) do
     report_failure(state, reason)
@@ -787,7 +844,7 @@ defmodule Teals.Connection do
   defp report_failure(%{reported: true}, _reason), do: :ok
 
   defp report_failure(%{phase: :open, handshake: nil} = state, reason),
-    do: send(state.owner, {:teals_error, state.socket, reason})
+    do: send(state.owner, {state.tags.error, state.socket, reason})
 
   defp report_failure(_state, _reason), do: :ok
 
