@@ -139,11 +139,19 @@ func main() {
 	parallel := flag.Int("parallel", 1, "hold, churn: connections at a time")
 	duration := flag.Duration("duration", 0, "churn: stop starting connections after this long")
 	modes := flag.String("modes", "e", "churn: exchanges to cycle through (see fleet.go)")
-	path := flag.String("path", "/raw", "upgrade: the path to ask an upgrade of")
+	path := flag.String("path", "/raw", "upgrade or https: request path")
+	group := flag.String("group", "", "https: offer just this group (X25519MLKEM768 or X25519)")
 	websocket := flag.Bool("websocket", false, "upgrade: ask for a WebSocket instead of a raw stream")
 	readfirst := flag.Bool("readfirst", false, "upgrade: read the whole reply before sending data and close_notify")
 	early := flag.String("early", "", "upgrade: send data and close_notify before the 101 response, \"separate\" or \"together\" with the request (see upgrade.go)")
 	flag.Parse()
+
+	if *name == "https" {
+		if err := https(*addr, *ca, *path, *group); err != nil {
+			fail(err)
+		}
+		return
+	}
 
 	// Fleet cases run many connections and print their own summary.
 	if *name == "hold" || *name == "churn" {
@@ -180,8 +188,8 @@ func main() {
 		err = c.abandon(*send, *read)
 	case "corrupt":
 		err = c.corrupt(*send, *corrupt, *batch)
-	case "upgrade":
-		err = c.upgrade(*path, *send, *early, *websocket, *readfirst)
+	case "upgrade", "upgrade-abort":
+		err = c.upgrade(*path, *send, *early, *websocket, *readfirst, *name == "upgrade-abort")
 	default:
 		err = fmt.Errorf("unknown case %q", *name)
 	}
@@ -217,6 +225,14 @@ func loadRoots(ca string) (*x509.CertPool, error) {
 	return roots, nil
 }
 
+func tlsConfig(roots *x509.CertPool) *tls.Config {
+	return &tls.Config{
+		RootCAs:    roots,
+		ServerName: "localhost",
+		MinVersion: tls.VersionTLS13,
+	}
+}
+
 func dial(addr, ca string) (*client, error) {
 	roots, err := loadRoots(ca)
 	if err != nil {
@@ -239,11 +255,7 @@ func connect(addr string, roots *x509.CertPool, deadline time.Time) (*client, er
 	}
 
 	spy := &spyConn{Conn: tcp}
-	conn := tls.Client(spy, &tls.Config{
-		RootCAs:    roots,
-		ServerName: "localhost",
-		MinVersion: tls.VersionTLS13,
-	})
+	conn := tls.Client(spy, tlsConfig(roots))
 	if err := conn.Handshake(); err != nil {
 		tcp.Close()
 		return nil, err

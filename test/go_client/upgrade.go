@@ -18,7 +18,8 @@ import (
 // With websocket the request asks for a WebSocket instead, and with
 // readfirst the client reads the whole reply after the 101 and only then
 // sends n bytes and close_notify, which the server may no longer read.
-func (c *client) upgrade(path string, n int64, early string, websocket, readfirst bool) error {
+// With abort the client closes TCP after the 101 without a TLS alert.
+func (c *client) upgrade(path string, n int64, early string, websocket, readfirst, abort bool) error {
 	protocol := "Upgrade: raw\r\n"
 	if websocket {
 		protocol = "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
@@ -50,6 +51,9 @@ func (c *client) upgrade(path string, n int64, early string, websocket, readfirs
 		}
 		if err := c.readHead(); err != nil {
 			return err
+		}
+		if abort {
+			return c.spy.Conn.Close()
 		}
 		if err := c.write(n); err != nil {
 			return err

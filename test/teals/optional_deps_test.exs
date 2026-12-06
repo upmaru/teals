@@ -14,13 +14,21 @@ defmodule Teals.OptionalDepsTest do
   describe "optional dependencies" do
     @cowboy_apps ~w(cowboy cowlib cowboy_telemetry plug_cowboy)
 
+    test "without the web server dependencies, the core still compiles and handshakes" do
+      assert without(
+               ~w(ranch bandit thousand_island) ++ @cowboy_apps,
+               ["Elixir.Teals.Ranch", "Elixir.Teals.Cowboy", "Elixir.Teals.ThousandIsland"]
+             ) =~ "ranch: false, cowboy: false, thousand_island: false, ok"
+    end
+
     test "without Ranch, the transport and the stream handler are left out" do
       assert without(~w(ranch) ++ @cowboy_apps, ["Elixir.Teals.Ranch", "Elixir.Teals.Cowboy"]) =~
-               "ranch: false, cowboy: false, ok"
+               "ranch: false, cowboy: false, thousand_island: true, ok"
     end
 
     test "with Ranch but without Cowboy, only the stream handler is left out" do
-      assert without(@cowboy_apps, ["Elixir.Teals.Cowboy"]) =~ "ranch: true, cowboy: false, ok"
+      assert without(@cowboy_apps, ["Elixir.Teals.Cowboy"]) =~
+               "ranch: true, cowboy: false, thousand_island: true, ok"
     end
   end
 
@@ -64,12 +72,18 @@ defmodule Teals.OptionalDepsTest do
     [fixtures, lib] = System.argv()
     ranch = Code.ensure_loaded?(:ranch_transport)
     cowboy = Code.ensure_loaded?(:cowboy_stream)
+    island = Code.ensure_loaded?(ThousandIsland.Transport)
     ^ranch = Code.ensure_loaded?(Teals.Ranch)
     ^cowboy = Code.ensure_loaded?(Teals.Cowboy.StreamHandler)
+    ^island = Code.ensure_loaded?(Teals.ThousandIsland)
 
     # Each module whose dependency is missing compiles to nothing.
     sources =
-      [{ranch, "ranch.ex"}, {cowboy, "cowboy/stream_handler.ex"}]
+      [
+        {ranch, "ranch.ex"},
+        {cowboy, "cowboy/stream_handler.ex"},
+        {island, "thousand_island.ex"}
+      ]
       |> Enum.reject(&elem(&1, 0))
       |> Enum.map(&Path.join(lib, elem(&1, 1)))
 
@@ -79,6 +93,7 @@ defmodule Teals.OptionalDepsTest do
 
     ^ranch = Code.ensure_loaded?(Teals.Ranch)
     ^cowboy = Code.ensure_loaded?(Teals.Cowboy.StreamHandler)
+    ^island = Code.ensure_loaded?(Teals.ThousandIsland)
 
     {:ok, _} = Application.ensure_all_started(:ssl)
     identity = Path.join([fixtures, "identity", "ec-p256"])
@@ -104,7 +119,7 @@ defmodule Teals.OptionalDepsTest do
     {:ok, socket} = Teals.handshake(tcp, config, 5000)
     :ok = Teals.send(socket, "ok")
     {:ok, "ok"} = Task.await(client)
-    IO.puts("ranch: #{ranch}, cowboy: #{cowboy}, ok")
+    IO.puts("ranch: #{ranch}, cowboy: #{cowboy}, thousand_island: #{island}, ok")
     """
   end
 end
