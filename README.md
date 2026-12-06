@@ -1,7 +1,7 @@
 # teals
 
-TLS 1.3 server sockets for Elixir that keep TLS 1.3 half-close, for Ranch and
-Cowboy, backed by [rustls](https://github.com/rustls/rustls) in a NIF.
+TLS 1.3 server sockets for Elixir that keep TLS 1.3 half-close, with Ranch,
+Cowboy and Bandit integrations, backed by [rustls](https://github.com/rustls/rustls) in a NIF.
 
 In TLS 1.3 a peer's `close_notify` ends only its own direction. OTP `:ssl`
 closes both directions when it receives one
@@ -223,6 +223,75 @@ openssl s_client -connect 127.0.0.1:8443 -servername localhost \
 curl --http1.1 --cacert server.pem --cert client.pem --key client-key.pem \
   https://localhost:8443/
 ```
+
+## Bandit HTTPS
+
+For the Teals 0.2 release line, add Bandit to your application's dependencies.
+The integration tests use Bandit 1.15.0 and Thousand Island 1.6.0.
+Bandit brings in Thousand Island as a dependency.
+
+```elixir
+def deps do
+  [
+    {:teals, "~> 0.2.0"},
+    {:bandit, "~> 1.15.0"}
+  ]
+end
+```
+
+Add the HTTPS listener to your application supervisor. Use absolute PEM
+paths or paths relative to Bandit's `:otp_app`. Use your existing Plug in
+place of `MyApp.Router`.
+
+```elixir
+children = [
+  {Bandit,
+   plug: MyApp.Router,
+   scheme: :https,
+   port: 8443,
+   certfile: Path.expand("server.pem"),
+   keyfile: Path.expand("server-key.pem"),
+   thousand_island_options: [transport_module: Teals.ThousandIsland]}
+]
+
+Supervisor.start_link(children, strategy: :one_for_one)
+```
+
+Bandit's HTTP settings determine the advertised ALPN values. HTTP/1.1 still
+works without ALPN when enabled. Both HTTP versions are enabled by default.
+
+To require a trusted client certificate, use these `thousand_island_options`
+in the child specification. The Plug can read the leaf certificate in DER
+as `Plug.Conn.get_peer_data(conn).ssl_cert`. With `verify: :optional`, a client
+may connect anonymously and the field is `nil`.
+
+```elixir
+thousand_island_options: [
+  transport_module: Teals.ThousandIsland,
+  transport_options: [
+    teals: [verify: :required, cacertfile: Path.expand("client-ca.pem")]
+  ]
+]
+```
+
+Use OpenSSL 3.5 or later to check which group the listener negotiates.
+Use the CA that issued the server certificate in `-CAfile`.
+
+```sh
+printf 'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' |
+  openssl s_client -connect localhost:8443 -servername localhost \
+    -verify_hostname localhost -verify_return_error -CAfile server-ca.pem \
+    -tls1_3 -groups X25519MLKEM768 -brief -ign_eof
+```
+
+The output reports `X25519MLKEM768` as the negotiated TLS 1.3 group.
+Use `-groups X25519` to verify classical fallback, which OpenSSL can show
+as `Peer Temp Key: X25519`. For the mTLS listener,
+add `-cert client.pem -key client-key.pem`.
+
+When the peer sends TLS `close_notify`, the Bandit connection finishes after
+already queued writes drain and Teals sends its own `close_notify`. A TLS
+error or truncated TCP stream also ends the HTTP or WebSocket handler.
 
 ## Performance
 
