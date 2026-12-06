@@ -131,7 +131,7 @@ func main() {
 	cut := flag.Int("cut", 0, "truncate: send one more record but its last cut bytes")
 	read := flag.Int64("read", 0, "abandon: bytes to read before closing")
 	fin := flag.Bool("fin", false, "reply: shut down the TCP write side after close_notify")
-	wait := flag.Bool("wait", false, "reply: read a line from stdin before sending, and another before reading")
+	wait := flag.Bool("wait", false, "wait before sending and again before reading (reply), or before writing the broken record (corrupt)")
 	trail := flag.String("trail", "", "reply: after close_notify, also send garbage or a copy of the last record")
 	corrupt := flag.String("corrupt", "", "corrupt: break the next record's tag, length or type")
 	batch := flag.Bool("batch", false, "corrupt: read a line from stdin, then send the bytes and the broken record in one TCP write")
@@ -187,7 +187,7 @@ func main() {
 	case "abandon":
 		err = c.abandon(*send, *read)
 	case "corrupt":
-		err = c.corrupt(*send, *corrupt, *batch)
+		err = c.corrupt(*send, *corrupt, *batch, *wait)
 	case "upgrade", "upgrade-abort":
 		err = c.upgrade(*path, *send, *early, *websocket, *readfirst, *name == "upgrade-abort")
 	default:
@@ -485,7 +485,8 @@ func (c *client) trailing(kind string) ([]byte, error) {
 // length over the limit ("length") or an unknown content type ("type"); then
 // read until the server's alert. With batch, it starts when the test writes a
 // line to stdin, and the n bytes share the broken record's TCP write.
-func (c *client) corrupt(n int64, kind string, batch bool) error {
+// With wait, it waits for a line before writing the broken record.
+func (c *client) corrupt(n int64, kind string, batch, wait bool) error {
 	edits := map[string]func([]byte) []byte{
 		"tag":    func(b []byte) []byte { b[len(b)-1] ^= 1; return b },
 		"length": func(b []byte) []byte { b[3], b[4] = 0x48, 0x01; return b },
@@ -495,14 +496,20 @@ func (c *client) corrupt(n int64, kind string, batch bool) error {
 	if !ok {
 		return fmt.Errorf("unknown corruption %q", kind)
 	}
+	input := bufio.NewReader(os.Stdin)
 	if batch {
-		if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+		if _, err := input.ReadString('\n'); err != nil {
 			return err
 		}
 		c.spy.hold = true
 	}
 	if err := c.write(n); err != nil {
 		return err
+	}
+	if wait {
+		if _, err := input.ReadString('\n'); err != nil {
+			return err
+		}
 	}
 	c.spy.hold = true
 	if _, err := c.tls.Write(make([]byte, 1000)); err != nil {

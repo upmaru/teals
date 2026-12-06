@@ -2,6 +2,7 @@ defmodule Teals.BanditTest do
   use ExUnit.Case, async: true
 
   alias Plug.Conn
+  alias Teals.Connection
   alias Teals.Test.GoClient
   alias Teals.ThousandIsland, as: Transport
 
@@ -530,20 +531,29 @@ defmodule Teals.BanditTest do
     end
   end
 
+  defp accept_corrupt(timing) do
+    accept(fn port ->
+      args = go_args(port, "corrupt", ["-send", "4", "-corrupt", "tag", timing])
+
+      Port.open({:spawn_executable, GoClient.binary()}, [
+        :binary,
+        :exit_status,
+        :stderr_to_stdout,
+        {:line, 2_048},
+        {:args, args}
+      ])
+    end)
+  end
+
+  defp corrupt_result(client) do
+    assert_receive {^client, {:data, {:eol, json}}}, @timeout
+    assert_receive {^client, {:exit_status, 0}}, @timeout
+    :json.decode(json)
+  end
+
   @tag :go
   test "active once delivers plaintext before a terminal TLS error" do
-    {socket, client} =
-      accept(fn port ->
-        args = go_args(port, "corrupt", ["-send", "4", "-corrupt", "tag", "-batch"])
-
-        Port.open({:spawn_executable, GoClient.binary()}, [
-          :binary,
-          :exit_status,
-          :stderr_to_stdout,
-          {:line, 2_048},
-          {:args, args}
-        ])
-      end)
+    {socket, client} = accept_corrupt("-batch")
 
     assert :ok = Transport.setopts(socket, active: :once)
     assert Port.command(client, "\n")
@@ -552,10 +562,47 @@ defmodule Teals.BanditTest do
     assert {:ssl, ^socket, <<data::binary-size(4)>>} = first
     assert_receive {:ssl_error, ^socket, {:tls, _}}, @timeout
     assert_receive {:DOWN, ^monitor, :process, _, _}, @timeout
-    assert_receive {^client, {:data, {:eol, json}}}, @timeout
-    assert_receive {^client, {:exit_status, 0}}, @timeout
 
-    assert :json.decode(json)["sent_sha256"] ==
+    assert corrupt_result(client)["sent_sha256"] ==
              Base.encode16(:crypto.hash(:sha256, data), case: :lower)
+  end
+
+  @tag :go
+  test "a fatal TLS error during handoff follows the old owner's pending data" do
+    {socket, client} = accept_corrupt("-wait")
+    pid = socket.pid
+    test = self()
+
+    assert :ok = Transport.setopts(socket, active: :once)
+    assert wait_for_pending_data(socket, System.monotonic_time(:millisecond) + @timeout)
+    assert :ok = Transport.setopts(socket, active: :once)
+
+    owner =
+      Task.async(fn ->
+        monitor = Process.monitor(pid)
+        send(test, {:monitoring, pid})
+        assert_receive {_, ^socket, _} = first, @timeout
+        assert {:ssl, ^socket, <<data::binary-size(4)>>} = first
+        assert_receive {:ssl_error, ^socket, {:tls, _}}, @timeout
+        assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}, @timeout
+        refute_received {_, ^socket, _}
+        data
+      end)
+
+    assert_receive {:monitoring, ^pid}, @timeout
+
+    # Pause between the two steps of controlling_process/2. The client's
+    # response means Teals has closed TCP while the handoff is still held.
+    assert :ok = Connection.controlling_process(pid, owner.pid)
+    assert Port.command(client, "\n")
+    result = corrupt_result(client)
+    assert %{failed: {:tls, _}, buffer: <<>>} = :sys.get_state(pid)
+
+    assert_received {:ssl, ^socket, _} = pending
+    assert :ok = Connection.release(pid, [pending])
+
+    data = Task.await(owner, @timeout)
+    assert result["sent_sha256"] == Base.encode16(:crypto.hash(:sha256, data), case: :lower)
+    refute_received {_, ^socket, _}
   end
 end
