@@ -20,7 +20,7 @@
 ## 4. Consumer and repository verification
 
 - [x] 4.1 Compile a fresh consumer depending on Teals and Bandit without Ranch or Cowboy. Run the documented child against a TLS client and confirm the standard Bandit transport still works in a separate listener.
-- [ ] 4.2 Run `mise run check` and the platform CI jobs. Record tested versions, platforms, and handshake, HTTP/2 and WebSocket results in OpenSpec before claiming support.
+- [x] 4.2 Run `mise run check` and the platform CI jobs. Record tested versions, platforms, and handshake, HTTP/2 and WebSocket results in OpenSpec before claiming support.
 
 ## Verification results
 
@@ -54,4 +54,15 @@
   runs each completed 221 Elixir tests on macOS and 198 on Linux with zero
   failures. The Linux container lacked the Incus and Docker clients, which
   were available for the macOS runs. All six load tests passed on each host.
-- Hosted Ubuntu 24.04 and macOS 15 jobs remain pending for this local change.
+- [Hosted CI](https://github.com/upmaru/teals/actions/runs/47625376098)
+  passed all six jobs on implementation commit `00f462b` in draft PR #38.
+  The [Ubuntu 24.04 library job](https://github.com/upmaru/teals/actions/runs/47625376098/job/146005550735)
+  ran 221 Elixir tests and the [macOS 15 library job](https://github.com/upmaru/teals/actions/runs/47625376098/job/146005550750)
+  ran 198, with zero failures. Both ran the 18 Bandit integration tests,
+  including TLS handshake handling, HTTP/2, and WebSocket shutdown, and
+  passed all six load tests. AddressSanitizer passed on
+  [Ubuntu](https://github.com/upmaru/teals/actions/runs/47625376098/job/146005550832)
+  and [macOS](https://github.com/upmaru/teals/actions/runs/47625376098/job/146005550840).
+  The [fuzz](https://github.com/upmaru/teals/actions/runs/47625376098/job/146005550574)
+  and [Cargo deny](https://github.com/upmaru/teals/actions/runs/47625376098/job/146005550713)
+  jobs passed.
