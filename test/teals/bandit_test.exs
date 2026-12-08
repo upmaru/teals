@@ -404,7 +404,8 @@ defmodule Teals.BanditTest do
     assert {:ok, {:http_response, {1, 1}, 101, _}} = :ssl.recv(tls, 0, @timeout)
     assert content_length(tls, nil) == nil
     assert :ok = :ssl.setopts(tls, packet: :raw)
-    assert_receive {:websocket, handler}
+    # Bandit sends 101 before it initializes the WebSocket handler.
+    assert_receive {:websocket, handler}, @timeout
 
     for {opcode, kind, data} <- [{1, :text, "ping"}, {2, :binary, <<0, 255>>}] do
       mask = :crypto.strong_rand_bytes(4)
