@@ -3,24 +3,59 @@
 TLS 1.3 server sockets for Elixir that keep TLS 1.3 half-close, with Ranch,
 Cowboy and Bandit integrations, backed by [rustls](https://github.com/rustls/rustls) in a NIF.
 
-In TLS 1.3 a peer's `close_notify` ends only its own direction. OTP `:ssl`
-closes both directions when it receives one
-([erlang/otp#12296](https://github.com/erlang/otp/issues/12296)), so a server
-cannot reply after a client has finished sending. That breaks protocols that
-rely on half-close, such as the Docker CLI's attached streams and file
-transfer tunnels. teals keeps the write side open, and fits under Cowboy as a
-Ranch transport.
-
-Teals supports [hybrid post-quantum key exchange](#hybrid-tls-configuration)
-in TLS 1.3.
-
 The design, requirements and tasks are in
 [`openspec/changes/add-half-close-tls-server`](https://github.com/upmaru/teals/tree/main/openspec/changes/add-half-close-tls-server).
 
+## Table of contents
+
+- [Why?](#why)
+- [Installation](#installation)
+- [Hybrid TLS configuration](#hybrid-tls-configuration)
+  - [Plain TCP](#plain-tcp)
+  - [Ranch](#ranch)
+  - [Cowboy](#cowboy)
+  - [Verify hybrid negotiation](#verify-hybrid-negotiation)
+- [Bandit HTTPS](#bandit-https)
+  - [Phoenix endpoint](#phoenix-endpoint)
+- [Performance](#performance)
+- [Development](#development)
+- [License](#license)
+
+## Why?
+
+Teals grew out of building a TLS gateway for Docker. When stdin reaches EOF
+during `docker exec -i` or `docker attach`, the client can send TLS 1.3
+`close_notify` and keep reading the command's output. In our tests, OTP 27's
+`:ssl` could close the entire connection on that alert in active mode, dropping
+the rest of the reply. [OTP issue #12296](https://github.com/erlang/otp/issues/12296)
+
+Teals delivers the remaining input, reports EOF, and keeps the server's write
+side open so the command can finish sending output. Our regression tests run
+the Docker CLI against a test Engine endpoint and check that it receives output
+written after stdin closes. [Docker CLI tests](test/teals/docker_test.exs)
+
+The earlier [X25519 loopback benchmarks](#performance) compared Teals with
+OTP 27.3.
+
+- **Lower handshake CPU.** The server used 49–65% less CPU per full handshake
+  across the tested certificate types and platforms.
+- **Higher concurrent upload throughput.** With 16 connections, aggregate
+  upload throughput was 2.17× on macOS arm64 and 3.02× on Linux x86_64.
+- **Lower idle memory on macOS.** Teals used 24.8 KiB per idle connection
+  including native allocations, compared with 26.6 KiB for `:ssl`. The Linux
+  figures cover BEAM memory only.
+
+In the same runs, Linux downloads favored `:ssl`, and small echo throughput
+was close on both platforms.
+
+Teals also offers [hybrid post-quantum key exchange](#hybrid-tls-configuration)
+on OTP 27 using the same PEM certificate and key. OTP added native support
+for hybrid groups in 28.3. [OTP 28.3 release notes](https://www.erlang.org/patches/OTP-28.3)
+
 ## Installation
 
-Add Teals to your application's dependencies. For Cowboy, add the optional
-Cowboy dependency, which brings in Ranch.
+Add Teals `0.2.0` from Hex to your application's `mix.exs`. For Cowboy,
+include the optional Cowboy dependency, which brings in Ranch.
 
 ```elixir
 defp deps do
@@ -33,7 +68,7 @@ end
 
 For a custom Ranch protocol, use `{:ranch, "~> 2.2"}`. For a plain TCP
 server, use just `teals`. See [Bandit HTTPS](#bandit-https) for the Bandit
-dependencies. Teals requires Elixir 1.19 or later.
+dependencies. Then run `mix deps.get`. Teals requires Elixir 1.19 or later.
 
 Hex packages use precompiled NIFs on `aarch64-apple-darwin`,
 `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (glibc 2.34 or
@@ -333,8 +368,9 @@ protocol, so only the TLS calls differ; a Go `crypto/tls` client drives both
 over loopback from its own process. The client offers only X25519 to both
 servers. Each figure, memory included, is the median of 5 rounds with OTP
 27.3 and 16 schedulers. Both servers negotiated TLS_AES_128_GCM_SHA256, and
-every handshake was a full one.
-Transfer and echo figures leave out opening their connections.
+every handshake was a full one. The Teals build in these runs used the
+`ring` provider for rustls. Transfer and echo figures leave out opening
+their connections.
 
 Linux x86_64: an Ubuntu 24.04 container limited to 16 threads of an Intel Xeon
 E5-2697 v4; OTP's crypto uses Ubuntu's OpenSSL 3.0.13.
