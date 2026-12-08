@@ -260,9 +260,10 @@ func main() {
 		fatal(errors.New("no certificate in " + *ca))
 	}
 	b := &bench{addr: *addr, tls: &tls.Config{
-		RootCAs:    roots,
-		ServerName: "localhost",
-		MinVersion: tls.VersionTLS13,
+		RootCAs:          roots,
+		ServerName:       "localhost",
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519},
 		// No session cache: every handshake is a full one.
 	}}
 

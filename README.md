@@ -330,9 +330,10 @@ Compared with OTP's `:ssl` as a TLS 1.3 server, by
 [`bench/run.exs`](https://github.com/upmaru/teals/blob/main/bench/run.exs)
 (`mise run bench`). Both servers run in one VM behind the same accept loop and
 protocol, so only the TLS calls differ; a Go `crypto/tls` client drives both
-over loopback from its own process. Each figure, memory included, is the
-median of 5 rounds with OTP 27.3 and 16 schedulers. Both servers negotiated
-TLS_AES_128_GCM_SHA256 with X25519, and every handshake was a full one.
+over loopback from its own process. The client offers only X25519 to both
+servers. Each figure, memory included, is the median of 5 rounds with OTP
+27.3 and 16 schedulers. Both servers negotiated TLS_AES_128_GCM_SHA256, and
+every handshake was a full one.
 Transfer and echo figures leave out opening their connections.
 
 Linux x86_64: an Ubuntu 24.04 container limited to 16 threads of an Intel Xeon
