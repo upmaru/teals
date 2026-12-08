@@ -1,7 +1,7 @@
 defmodule Teals.MixProject do
   use Mix.Project
 
-  @version "0.1.0"
+  @version "0.2.0"
   @source_url "https://github.com/upmaru/teals"
 
   def project do
@@ -13,7 +13,7 @@ defmodule Teals.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
       description:
-        "TLS 1.3 server sockets with half-close, for Ranch and Cowboy, backed by rustls",
+        "TLS 1.3 server sockets with half-close, for Ranch, Cowboy and Bandit, backed by rustls",
       source_url: @source_url,
       homepage_url: @source_url,
       package: package(),
@@ -59,6 +59,9 @@ defmodule Teals.MixProject do
       # The Ranch transport and Cowboy stream handler are optional.
       {:ranch, "~> 2.2", optional: true},
       {:cowboy, "~> 2.12", optional: true},
+      # An opt-in transport for Bandit HTTPS.
+      {:thousand_island, "~> 1.6.0", optional: true},
+      {:bandit, "~> 1.15.0", only: [:test, :asan, :artifact]},
       # Tests read the client certificate through Plug as well as Cowboy.
       {:plug_cowboy, "~> 2.7", only: [:test, :asan, :artifact]},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},

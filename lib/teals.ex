@@ -1,7 +1,7 @@
 defmodule Teals do
   @moduledoc """
-  TLS 1.3 server sockets that keep the half-close TLS 1.3 allows, for Ranch
-  and Cowboy, backed by rustls in a NIF.
+  TLS 1.3 server sockets that keep the half-close TLS 1.3 allows, with Ranch,
+  Cowboy and Bandit integrations, backed by rustls in a NIF.
 
   It provides `config/1`, `handshake/3` on an accepted TCP socket, passive
   `recv/3` and active mode, `send/2` from any process, half-close with
@@ -10,6 +10,7 @@ defmodule Teals do
   `close_notify`, the Ranch transport `Teals.Ranch`, and
   `Teals.Cowboy.StreamHandler`, which gives Cowboy and Plug the client
   certificate and ends WebSockets on the peer's `close_notify`.
+  The optional `Teals.ThousandIsland` transport serves Bandit HTTPS.
 
   ## Connections
 
@@ -124,6 +125,10 @@ defmodule Teals do
   Validates a server configuration and builds it once, for use by every
   connection.
 
+  Every configuration offers TLS 1.3 key exchange with `X25519MLKEM768`,
+  X25519, P-256 and P-384. The first group in the client's preference list
+  that the server supports is used.
+
   Returns `{:ok, config}`, or `{:error, reason}` without a configuration. An
   error never contains key material.
 
@@ -173,7 +178,15 @@ defmodule Teals do
           {:ok, Socket.t()} | {:error, term()}
   def handshake(tcp, %Config{} = config, timeout \\ :infinity)
       when timeout == :infinity or (is_integer(timeout) and timeout >= 0) do
-    {:ok, pid} = Connection.start(self(), config)
+    handshake(tcp, config, timeout, :teals)
+  end
+
+  @doc false
+  @spec handshake(:gen_tcp.socket(), Config.t(), timeout(), :teals | :ssl) ::
+          {:ok, Socket.t()} | {:error, term()}
+  def handshake(tcp, %Config{} = config, timeout, notifications)
+      when notifications in [:teals, :ssl] do
+    {:ok, pid} = Connection.start(self(), config, notifications)
 
     case :gen_tcp.controlling_process(tcp, pid) do
       :ok ->
@@ -329,12 +342,17 @@ defmodule Teals do
   end
 
   defp take_messages(socket, acc) do
+    tags = Socket.message_tags(socket)
+    take_messages(socket, tags, acc)
+  end
+
+  defp take_messages(socket, tags, acc) do
     receive do
-      {:teals, ^socket, _data} = message -> take_messages(socket, [message | acc])
-      {:teals_read_closed, ^socket} = message -> take_messages(socket, [message | acc])
-      {:teals_closed, ^socket} = message -> take_messages(socket, [message | acc])
-      {:teals_error, ^socket, _reason} = message -> take_messages(socket, [message | acc])
-      {:teals_passive, ^socket} = message -> take_messages(socket, [message | acc])
+      {tag, ^socket, _} = message when tag in [tags.data, tags.error] ->
+        take_messages(socket, tags, [message | acc])
+
+      {tag, ^socket} = message when tag in [tags.read_closed, tags.closed, tags.passive] ->
+        take_messages(socket, tags, [message | acc])
     after
       0 -> Enum.reverse(acc)
     end

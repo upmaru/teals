@@ -39,6 +39,10 @@ run = [
 description = "Run the load tests alone: memory per connection, handshake load and a long run"
 run = "MIX_ENV=test mix test --only load"
 
+[tasks.bench]
+description = "Compare teals with OTP's :ssl as TLS 1.3 servers (bench/run.exs)"
+run = 'elixir --erl "+sbwt none +sbwtdcpu none +sbwtdio none" -S mix run bench/run.exs'
+
 [tasks.check]
 description = "Format, compile, Credo, cargo fmt, clippy and tests, gofmt and go vet, Elixir tests and OpenSpec validation"
 run = [
@@ -48,15 +52,18 @@ run = [
   # The Go client of the interoperability tests.
   'unformatted=$(gofmt -l test/go_client) && [ -z "$unformatted" ] || { echo "gofmt: $unformatted"; exit 1; }',
   "GOTOOLCHAIN=local go -C test/go_client vet ./...",
+  # The Go client of the benchmark.
+  'unformatted=$(gofmt -l bench/client) && [ -z "$unformatted" ] || { echo "gofmt: $unformatted"; exit 1; }',
+  "GOTOOLCHAIN=local go -C bench/client vet ./...",
   # Clippy builds the NIF with the dev profile and `mix compile` with the
   # release profile; compile_error! in Rustler and in the crate fails either if
   # panics would abort. --all-features includes the test-panic NIF.
   "cargo clippy --manifest-path native/teals_nif/Cargo.toml --locked --workspace --all-targets --all-features -- -D warnings",
   # The fuzz targets type-check on stable; running them needs nightly (mise run fuzz).
   "cargo clippy --manifest-path native/teals_nif/core/fuzz/Cargo.toml --locked --all-targets -- -D warnings",
-  # Only teals_core has Rust tests: a test binary of the NIF crate cannot link
-  # without the BEAM on Linux.
+  # Run the core and fuzz library tests without linking the NIF or the BEAM.
   "cargo test --manifest-path native/teals_nif/Cargo.toml --locked -p teals_core",
+  "cargo test --manifest-path native/teals_nif/core/fuzz/Cargo.toml --locked --lib",
   "mix compile --warnings-as-errors",
   "mix credo --strict",
   "MIX_ENV=test mix do compile --warnings-as-errors + test --warnings-as-errors",
