@@ -19,32 +19,30 @@ The design, requirements and tasks are in
 
 ## Installation
 
-The examples use the hybrid TLS implementation merged into `develop`. The
-published Hex release `0.1.0` uses classical key exchange. To try hybrid TLS
-now, pin the source revision in your application's `mix.exs`:
+Add Teals to your application's dependencies. For Cowboy, add the optional
+Cowboy dependency, which brings in Ranch.
 
 ```elixir
 defp deps do
   [
-    {:teals, github: "upmaru/teals", ref: "b53efe242463b7281d085f1ddb63c9a7c25fa20a"},
-    {:rustler, "~> 0.38", runtime: false},
-    # Cowboy brings in Ranch.
+    {:teals, "~> 0.2.0"},
     {:cowboy, "~> 2.12"}
   ]
 end
 ```
 
-For a custom Ranch protocol without Cowboy, use `{:ranch, "~> 2.2"}`. A
-plain TCP server needs only `teals` and the source-build dependency
-`rustler`. Run `mix deps.get` and `TEALS_BUILD=1 iex -S mix` from your
-application directory. Building from source needs Rust 1.91 or later and a
-C compiler. Teals requires Elixir 1.19 or later. Targets without
-pre-generated AWS-LC bindings also need CMake and libclang.
+For a custom Ranch protocol, use `{:ranch, "~> 2.2"}`. For a plain TCP
+server, use just `teals`. See [Bandit HTTPS](#bandit-https) for the Bandit
+dependencies. Teals requires Elixir 1.19 or later.
 
 Hex packages use precompiled NIFs on `aarch64-apple-darwin`,
 `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (glibc 2.34 or
-later). Teals downloads the NIF from GitHub Releases and checks it against
-the checksum in the Hex package. Other targets build from source.
+later). Teals downloads the NIF from GitHub Releases and verifies it
+against the checksum in the Hex package. To build from source on other
+targets or from a checkout, add `{:rustler, "~> 0.38", runtime: false}` and
+run Mix with `TEALS_BUILD=1`. A source build needs Rust 1.91 or later and a
+C compiler. Targets without pre-generated AWS-LC bindings also need
+CMake and libclang.
 
 The hybrid-enabled precompiled NIFs include AWS-LC. Their compressed
 artifacts are about 1.37 MB for macOS arm64, 1.51 MB for Linux x86_64, and
@@ -226,7 +224,7 @@ curl --http1.1 --cacert server.pem --cert client.pem --key client-key.pem \
 
 ## Bandit HTTPS
 
-For the Teals 0.2 release line, add Bandit to your application's dependencies.
+Add Bandit alongside Teals in your application's dependencies.
 The integration tests use Bandit 1.15.0 and Thousand Island 1.6.0.
 Bandit brings in Thousand Island as a dependency.
 
@@ -292,6 +290,39 @@ add `-cert client.pem -key client-key.pem`.
 When the peer sends TLS `close_notify`, the Bandit connection finishes after
 already queued writes drain and Teals sends its own `close_notify`. A TLS
 error or truncated TCP stream also ends the HTTP or WebSocket handler.
+
+### Phoenix endpoint
+
+If your Phoenix endpoint already uses `Bandit.PhoenixAdapter`, add
+`transport_module: Teals.ThousandIsland` to its existing
+`https[:thousand_island_options]`. Keep the endpoint in your application
+supervisor and preserve its other endpoint settings. If your endpoint uses
+Cowboy, add Bandit and select `Bandit.PhoenixAdapter`. Translate any
+Cowboy-specific listener options to Bandit options. Remove OTP TLS options
+such as `cipher_suite` and `versions` from the converted listener, which
+uses Teals' TLS 1.3 policy.
+
+For example, add this to the production section of `config/runtime.exs`.
+Set `TLS_CERTFILE` and `TLS_KEYFILE` to absolute PEM paths in the running
+application.
+
+```elixir
+config :my_app, MyAppWeb.Endpoint,
+  adapter: Bandit.PhoenixAdapter,
+  server: true,
+  https: [
+    port: 8443,
+    certfile: System.fetch_env!("TLS_CERTFILE"),
+    keyfile: System.fetch_env!("TLS_KEYFILE"),
+    thousand_island_options: [transport_module: Teals.ThousandIsland]
+  ]
+```
+
+Start the endpoint as usual. Use the OpenSSL command in
+[Bandit HTTPS](#bandit-https) to confirm that the Phoenix endpoint negotiates
+`X25519MLKEM768`. For mTLS, put the same `transport_options: [teals: ...]`
+from the Bandit example inside the endpoint's `thousand_island_options`.
+[Phoenix endpoint configuration](https://hexdocs.pm/phoenix/Phoenix.Endpoint.html#module-adapter-configuration)
 
 ## Performance
 
