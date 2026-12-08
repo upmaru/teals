@@ -3,9 +3,6 @@
 TLS 1.3 server sockets for Elixir that keep TLS 1.3 half-close, with Ranch,
 Cowboy and Bandit integrations, backed by [rustls](https://github.com/rustls/rustls) in a NIF.
 
-The design, requirements and tasks are in
-[`openspec/changes/add-half-close-tls-server`](https://github.com/upmaru/teals/tree/main/openspec/changes/add-half-close-tls-server).
-
 ## Table of contents
 
 - [Why?](#why)
