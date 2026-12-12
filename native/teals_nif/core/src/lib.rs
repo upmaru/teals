@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod der;
+pub mod mldsa65;
 pub mod session;
 
 pub use rustls;

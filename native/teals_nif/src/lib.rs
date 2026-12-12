@@ -11,5 +11,6 @@ compile_error!("teals_nif must be built with panic = \"unwind\"");
 
 mod config;
 mod connection;
+mod mldsa65;
 
 rustler::init!("Elixir.Teals.Native");

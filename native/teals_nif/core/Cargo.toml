@@ -10,6 +10,8 @@ publish = false
 # BEAM. Profiles, including `panic = "unwind"`, come from the workspace root.
 
 [dependencies]
+# Standalone ML-DSA-65, using the same AWS-LC backend as rustls.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 # The AWS-LC implementations of the certificate algorithms teals accepts.
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["aws-lc-rs"] }

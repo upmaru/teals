@@ -7,6 +7,7 @@ Cowboy and Bandit integrations, backed by [rustls](https://github.com/rustls/rus
 
 - [Why?](#why)
 - [Installation](#installation)
+- [Standalone ML-DSA-65 signatures](#standalone-ml-dsa-65-signatures)
 - [Hybrid TLS configuration](#hybrid-tls-configuration)
   - [Plain TCP](#plain-tcp)
   - [Ranch](#ranch)
@@ -79,6 +80,43 @@ CMake and libclang.
 The hybrid-enabled precompiled NIFs include AWS-LC. Their compressed
 artifacts are about 1.37 MB for macOS arm64, 1.51 MB for Linux x86_64, and
 1.37 MB for Linux arm64, an increase of about 0.6 MB per target.
+
+## Standalone ML-DSA-65 signatures
+
+`Teals.MLDSA65` signs and verifies binary messages on OTP 27 without a TLS
+socket or listener. It uses pure [FIPS 204](https://doi.org/10.6028/NIST.FIPS.204)
+ML-DSA-65 with an empty context. The caller supplies any domain separator,
+canonical serialization and transport encoding. TLS certificates and key
+exchange are independent of this API.
+
+This API is **unreleased**. The 0.2.0 artifacts lack these entry points.
+Build this revision from source as described under [Installation](#installation)
+or use a matching precompiled NIF once released. AWS-LC is bundled in the NIF.
+No system OpenSSL or OTP ML-DSA support is needed.
+
+```elixir
+alias Teals.MLDSA65
+
+{:ok, key, private_der} = MLDSA65.generate_key()
+{:ok, public} = MLDSA65.public_key(key)
+
+# Save private_der securely. Reload it once when starting the signer.
+{:ok, signer} = MLDSA65.load_key(private_der)
+payload = ~s({"request":1})
+message = <<"assertion/1", 0, payload::binary>>
+{:ok, signature} = MLDSA65.sign(signer, message)
+
+# A verifier needs only the trusted public key and the exact message bytes.
+:ok = MLDSA65.verify(public, message, signature)
+```
+
+The private key is an **unencrypted** 54-byte PKCS#8 v1 DER document in
+[RFC 9881 seed form](https://www.rfc-editor.org/rfc/rfc9881#section-6).
+Keep it in authenticated secret storage and never log it. Use the opaque
+handle for repeated signing. Public keys are 1,952 raw bytes and detached
+signatures are 3,309 raw bytes. Signatures can vary for the same input.
+Accept only `:ok` from verification. See `Teals.MLDSA65` for error tuples,
+including `{:error, :unavailable}` when native support is missing.
 
 ## Hybrid TLS configuration
 
