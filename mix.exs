@@ -1,7 +1,7 @@
 defmodule Teals.MixProject do
   use Mix.Project
 
-  @version "0.2.0"
+  @version "0.3.0"
   @source_url "https://github.com/upmaru/teals"
 
   def project do
@@ -13,7 +13,7 @@ defmodule Teals.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
       description:
-        "TLS 1.3 server sockets with half-close, for Ranch, Cowboy and Bandit, backed by rustls",
+        "TLS 1.3 sockets with half-close for Ranch, Cowboy and Bandit, plus ML-DSA-65 signatures",
       source_url: @source_url,
       homepage_url: @source_url,
       package: package(),

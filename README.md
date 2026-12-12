@@ -52,13 +52,13 @@ for hybrid groups in 28.3. [OTP 28.3 release notes](https://www.erlang.org/patch
 
 ## Installation
 
-Add Teals `0.2.0` from Hex to your application's `mix.exs`. For Cowboy,
+Add Teals `0.3.0` from Hex to your application's `mix.exs`. For Cowboy,
 include the optional Cowboy dependency, which brings in Ranch.
 
 ```elixir
 defp deps do
   [
-    {:teals, "~> 0.2.0"},
+    {:teals, "~> 0.3.0"},
     {:cowboy, "~> 2.12"}
   ]
 end
@@ -77,10 +77,6 @@ run Mix with `TEALS_BUILD=1`. A source build needs Rust 1.91 or later and a
 C compiler. Targets without pre-generated AWS-LC bindings also need
 CMake and libclang.
 
-The hybrid-enabled precompiled NIFs include AWS-LC. Their compressed
-artifacts are about 1.37 MB for macOS arm64, 1.51 MB for Linux x86_64, and
-1.37 MB for Linux arm64, an increase of about 0.6 MB per target.
-
 ## Standalone ML-DSA-65 signatures
 
 `Teals.MLDSA65` signs and verifies binary messages on OTP 27 without a TLS
@@ -89,10 +85,9 @@ ML-DSA-65 with an empty context. The caller supplies any domain separator,
 canonical serialization and transport encoding. TLS certificates and key
 exchange are independent of this API.
 
-This API is **unreleased**. The 0.2.0 artifacts lack these entry points.
-Build this revision from source as described under [Installation](#installation)
-or use a matching precompiled NIF once released. AWS-LC is bundled in the NIF.
-No system OpenSSL or OTP ML-DSA support is needed.
+Teals 0.3.0 includes this API in both precompiled and source-built NIFs.
+AWS-LC is bundled in the NIF. No system OpenSSL or OTP ML-DSA support is needed.
+See [Installation](#installation) for supported platforms and build requirements.
 
 ```elixir
 alias Teals.MLDSA65
@@ -301,7 +296,7 @@ Bandit brings in Thousand Island as a dependency.
 ```elixir
 def deps do
   [
-    {:teals, "~> 0.2.0"},
+    {:teals, "~> 0.3.0"},
     {:bandit, "~> 1.15.0"}
   ]
 end
