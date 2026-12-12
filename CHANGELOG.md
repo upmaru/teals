@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `Teals.MLDSA65` generates and reloads signing keys and signs and verifies
+  detached ML-DSA-65 signatures independently of TLS on OTP 27.
+
 ## 0.2.0
 
 - The optional `Teals.ThousandIsland` transport serves Bandit HTTPS with

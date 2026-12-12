@@ -22,6 +22,13 @@ defmodule Teals.Native do
     nif_versions: ["2.17"],
     targets: ~w(aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
 
+  # Older NIFs leave these stubs in place. Never substitute another algorithm.
+  def mldsa65_generate_key, do: {:error, :unavailable}
+  def mldsa65_load_key(_der), do: {:error, :unavailable}
+  def mldsa65_public_key(_key), do: {:error, :unavailable}
+  def mldsa65_sign(_key, _message), do: {:error, :unavailable}
+  def mldsa65_verify(_public_key, _message, _signature), do: {:error, :unavailable}
+
   # Runs on a dirty CPU scheduler.
   def config_new(_cert_pem, _key_pem, _verify, _cacerts_pem, _alpn), do: err()
 
