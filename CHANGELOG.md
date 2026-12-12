@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+- `Teals.MLDSA65` signs and verifies detached ML-DSA-65 signatures on OTP 27
+  without a TLS connection. It uses an empty context and preserves the exact
+  message bytes. TLS negotiation and certificate handling are unchanged.
+- Generate an opaque signing handle and an unencrypted PKCS#8 seed document
+  for secure storage. Reload the document to sign again with the same key.
+- The precompiled NIFs include ML-DSA-65 through AWS-LC. Upgrade the
+  `teals` dependency to `~> 0.3.0` to use the new API.
+
 ## 0.2.0
 
 - The optional `Teals.ThousandIsland` transport serves Bandit HTTPS with

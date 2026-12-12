@@ -250,6 +250,7 @@ dependencies = [
 name = "teals_core"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "rustls",
  "rustls-webpki",
 ]
