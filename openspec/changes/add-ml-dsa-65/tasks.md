@@ -26,3 +26,13 @@ cases 2 and 3 and independent verification of empty and binary messages.
   entry points. All five public operations returned `{:error, :unavailable}`.
 
 These runs did not qualify published artifacts.
+
+## 3. Review follow-up
+
+- [x] 3.1 Limit repeated native load failures and document scheduling costs for large messages. Verify retry and recovery in an isolated BEAM and run `mise run check`.
+
+On macOS arm64 with OTP 27.3.4.16, `mise run check` passed after the review
+changes (230 ExUnit tests, zero failures, seven excluded). In a separate
+BEAM, 25 consecutive attempts with the NIF absent generated one warning.
+After restoring the library, an immediate attempt returned `:unavailable`
+and the next one after 5.1 seconds succeeded.

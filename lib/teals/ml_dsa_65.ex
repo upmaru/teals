@@ -8,12 +8,21 @@ defmodule Teals.MLDSA65 do
   handles serialization and transport encoding. No TLS configuration, socket
   or listener is needed.
 
+  Signing and verification process the whole message on a dirty CPU
+  scheduler. Large messages can delay other work, including TLS handshakes.
+  Bound message sizes and concurrency when handling untrusted input.
+
   Operations return `{:error, :unavailable}` if native support is missing.
+  If the native module's load callback fails, calls return this error
+  immediately for five seconds unless the module loads in the meantime.
   Generation and signing also return this error if the provider fails.
   There is no fallback to another algorithm.
   """
 
   alias Teals.Native
+
+  @retry_at {__MODULE__, :retry_at}
+  @retry_ms 5_000
 
   @opaque signing_key :: reference()
 
@@ -81,6 +90,24 @@ defmodule Teals.MLDSA65 do
   end
 
   defp native(call) do
-    if Code.ensure_loaded?(Native), do: call.(), else: {:error, :unavailable}
+    if :erlang.module_loaded(Native) or load_native?(), do: call.(), else: {:error, :unavailable}
+  end
+
+  # In interactive mode each failed on_load logs a warning. Share only a
+  # retry deadline across callers, and bypass it as soon as the NIF loads.
+  defp load_native? do
+    now = System.monotonic_time(:millisecond)
+
+    with true <- now >= :persistent_term.get(@retry_at, now),
+         {:module, Native} <- Code.ensure_loaded(Native) do
+      true
+    else
+      {:error, :on_load_failure} ->
+        :persistent_term.put(@retry_at, System.monotonic_time(:millisecond) + @retry_ms)
+        false
+
+      _ ->
+        false
+    end
   end
 end

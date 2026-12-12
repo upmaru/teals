@@ -27,6 +27,11 @@ storage, wire encoding and application-specific assertion formats.
 - Keep the Rustler layer thin. Schedule cryptographic operations on dirty CPU
   schedulers because signing time varies and messages can exceed TLS record
   limits. Pass binaries by reference. No native file or socket access.
+- After a failed native load callback, record a monotonic retry deadline in
+  a single node-local persistent term. Check for a loaded module first so
+  recovery is immediate when another caller loads it. A short delay avoids
+  repeated warnings without permanently caching failure. Normal startup
+  and successful calls create no state. Concurrent initial callers can race.
 
 ## Risks / Trade-offs
 

@@ -38,3 +38,9 @@ Teals SHALL return documented tagged errors for malformed inputs or unavailable 
 #### Scenario: Missing implementation
 - **WHEN** the loaded native library lacks ML-DSA-65 support
 - **THEN** the API returns `{:error, :unavailable}`
+
+#### Scenario: Native module fails to load
+- **WHEN** the native module's load callback fails
+- **THEN** subsequent calls return `{:error, :unavailable}` without repeating the failed load for five seconds
+- **AND** a successfully loaded module is usable immediately, even during that interval
+- **AND** the next call after the interval can retry if the module remains unloaded
